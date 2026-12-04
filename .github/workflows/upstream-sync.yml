@@ -51,19 +51,58 @@ jobs:
           baseline="$(git rev-parse HEAD)"
           echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
 
+          # Upstream may delete workflows that this fork still uses. -X ours
+          # does not resolve modify/delete conflicts, so retain these fork-owned files.
+          resolve_fork_workflow_deletions() {
+            local unresolved path found=false
+            unresolved="$(git diff --name-only --diff-filter=U)"
+            [ -n "$unresolved" ] || return 1
+
+            while IFS= read -r path; do
+              case "$path" in
+                .github/workflows/build-remote.yml|.github/workflows/pull-request.yml)
+                  if git cat-file -e "$baseline:$path" 2>/dev/null; then
+                    git checkout --ours -- "$path"
+                    git add -- "$path"
+                    found=true
+                  else
+                    echo "::error::Cannot preserve missing baseline workflow: $path"
+                    return 1
+                  fi
+                  ;;
+                *)
+                  echo "::error::Unexpected merge conflict: $path"
+                  return 1
+                  ;;
+              esac
+            done <<< "$unresolved"
+
+            if [ "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "::error::Merge still has unresolved paths."
+              git diff --name-only --diff-filter=U
+              return 1
+            fi
+            [ "$found" = true ] || return 1
+            git commit --no-edit
+          }
+
           if ! git merge --no-edit -X ours edugeyser/master; then
-            echo "::error title=EduGeyser merge failed::Unresolved paths are listed below."
-            git diff --name-only --diff-filter=U || true
-            exit 1
+            if ! resolve_fork_workflow_deletions; then
+              echo "::error title=EduGeyser merge failed::Unresolved paths are listed below."
+              git diff --name-only --diff-filter=U || true
+              exit 1
+            fi
           fi
 
           if ! git merge --no-edit --no-ff -X ours -m "Merge latest GeyserMC/Geyser master" geysermc/master; then
             git merge --abort || true
             echo "::notice::Retrying the Geyser merge with rename detection disabled."
             if ! git merge --no-edit --no-ff -X ours -X no-renames -m "Merge latest GeyserMC/Geyser master" geysermc/master; then
-              echo "::error title=Geyser merge failed::Unresolved paths are listed below."
-              git diff --name-only --diff-filter=U || true
-              exit 1
+              if ! resolve_fork_workflow_deletions; then
+                echo "::error title=Geyser merge failed::Unresolved paths are listed below."
+                git diff --name-only --diff-filter=U || true
+                exit 1
+              fi
             fi
           fi
 
