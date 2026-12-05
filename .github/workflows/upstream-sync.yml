@@ -125,6 +125,7 @@ jobs:
             echo "::notice::Found Geyser's separate NetherNet implementation; retaining EduGeyser's existing transport stack."
 
             git restore --source="$BASELINE" --staged --worktree -- \
+              .github/workflows/build.yml \
               core/src/main/java/org/geysermc/geyser/Constants.java \
               core/src/main/java/org/geysermc/geyser/GeyserImpl.java \
               core/src/main/java/org/geysermc/geyser/command/CommandRegistry.java \
