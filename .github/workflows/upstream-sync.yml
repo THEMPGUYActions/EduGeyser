@@ -158,6 +158,14 @@ jobs:
             echo "preserved=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Preserve fork-owned GitHub Actions workflows
+        env:
+          BASELINE: ${{ steps.merge.outputs.baseline }}
+        run: |
+          # Upstream workflow definitions are not interchangeable with this fork's
+          # build, publishing, and synchronization workflows.
+          git restore --source="$BASELINE" --staged --worktree -- .github/workflows
+
       - name: Keep independent upstream secret-censoring fix
         run: |
           # This change is independent of Geyser's built-in NetherNet transport.
