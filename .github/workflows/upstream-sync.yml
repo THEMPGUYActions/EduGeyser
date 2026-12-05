@@ -134,6 +134,7 @@ jobs:
               core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java \
               core/src/main/java/org/geysermc/geyser/network/CIDRMatcher.java \
               core/src/main/java/org/geysermc/geyser/network/RaknetServer.java \
+              core/src/main/java/org/geysermc/geyser/network/bedrock/raknet \
               core/src/main/java/org/geysermc/geyser/network/netty/BedrockEncryptionControl.java \
               core/src/main/java/org/geysermc/geyser/util/LoginEncryptionUtils.java \
               core/src/test/java/org/geysermc/geyser/configuration/ConfigLoaderTest.java
