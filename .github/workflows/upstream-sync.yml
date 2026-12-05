@@ -125,6 +125,7 @@ jobs:
             echo "::notice::Found Geyser's separate NetherNet implementation; retaining EduGeyser's existing transport stack."
 
             # Retain fork mod-build helpers: Modrinth artifact naming and multi-dependency shading exclusions.
+          # Keep EduGeyser's Education protocol pins; update these intentionally when upstream adds API requirements.
           git restore --source="$BASELINE" --staged --worktree -- \
               .github/workflows/build.yml \
               core/src/main/java/org/geysermc/geyser/Constants.java \
