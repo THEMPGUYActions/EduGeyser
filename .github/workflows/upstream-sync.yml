@@ -143,6 +143,7 @@ jobs:
               build-logic/build.gradle.kts \
               build-logic/src/main/kotlin/geyser.modded-conventions.gradle.kts \
               build-logic/src/main/kotlin/geyser.modrinth-uploading-conventions.gradle.kts \
+              build-logic/src/main/kotlin/extensions.kt \
               core/src/main/java/org/geysermc/geyser/network/netty/BedrockEncryptionControl.java \
               core/src/main/java/org/geysermc/geyser/util/LoginEncryptionUtils.java \
               core/src/test/java/org/geysermc/geyser/configuration/ConfigLoaderTest.java
