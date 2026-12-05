@@ -134,10 +134,13 @@ jobs:
               core/src/main/java/org/geysermc/geyser/session/GeyserSession.java \
               core/src/main/java/org/geysermc/geyser/network/GeyserServerInitializer.java \
               core/src/main/java/org/geysermc/geyser/network/ConnectionRequests.java \
+              core/src/main/java/org/geysermc/geyser/network/JoinAddress.java \
               core/src/main/java/org/geysermc/geyser/network/BedrockPingHandler.java \
               core/src/main/java/org/geysermc/geyser/command/CommandRegistry.java \
               core/src/main/java/org/geysermc/geyser/command/defaults/ConnectionTestCommand.java \
               core/src/main/java/org/geysermc/geyser/translator/inventory/InventoryTranslator.java \
+              core/src/main/java/org/geysermc/geyser/registry/Registries.java \
+              core/src/main/java/org/geysermc/geyser/registry/type/ParticleMapping.java \
               core/src/main/java/org/geysermc/geyser/registry/loader/ParticleTypesRegistryLoader.java \
               core/src/main/java/org/geysermc/geyser/translator/protocol/java/level/JavaLevelParticlesTranslator.java \
               core/src/main/java/org/geysermc/geyser/translator/protocol/java/level/JavaExplodeTranslator.java \
@@ -164,13 +167,10 @@ jobs:
             # If EduGeyser has its own file at one of these paths, restore that version.
             for path in \
               core/src/main/java/org/geysermc/geyser/network/bedrock/nethernet \
+              core/src/main/java/org/geysermc/geyser/education \
               core/src/main/java/org/geysermc/geyser/network/nethernet \
               core/src/main/java/org/geysermc/geyser/command/defaults/NetherNetCommand.java \
               core/src/test/java/org/geysermc/geyser/network/bedrock/nethernet \
-              core/src/main/java/org/geysermc/geyser/education/ServerListAddress.java \
-              core/src/main/java/org/geysermc/geyser/education/PublicIpDetector.java \
-              core/src/main/java/org/geysermc/geyser/education/MessServerListManager.java \
-              core/src/main/java/org/geysermc/geyser/education/EducationCommand.java \
               core/src/main/java/org/geysermc/geyser/registry/loader/MapDecorationsLoader.java \
               core/src/main/java/org/geysermc/geyser/level/particle/ParticleMapping.java \
               core/src/main/java/org/geysermc/geyser/network/bedrock/LoginPacketHandler.java \
