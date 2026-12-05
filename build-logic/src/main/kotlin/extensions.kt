@@ -147,9 +147,6 @@ fun projectVersion(project: Project): String =
 fun versionName(project: Project): String =
     "Geyser-" + project.name.replaceFirstChar { it.uppercase() } + "-" + projectVersion(project)
 
-fun versionName(project: Project): String =
-    "Geyser-" + project.name.replaceFirstChar { it.uppercase() } + "-" + projectVersion(project)
-
 fun buildNumber(): Int =
     (System.getenv("BUILD_NUMBER"))?.let { Integer.parseInt(it) } ?: -1
 
