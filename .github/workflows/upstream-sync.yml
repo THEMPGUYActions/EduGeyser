@@ -127,7 +127,7 @@ jobs:
             git restore --source="$BASELINE" --staged --worktree -- \
               .github/workflows/build.yml \
               core/src/main/java/org/geysermc/geyser/Constants.java \
-              core/src/main/java/org/geysermc/geyser/level/BedrockMapIcon.java \\
+              core/src/main/java/org/geysermc/geyser/level/BedrockMapIcon.java \
               core/src/main/java/org/geysermc/geyser/GeyserImpl.java \
               core/src/main/java/org/geysermc/geyser/command/CommandRegistry.java \
               core/src/main/java/org/geysermc/geyser/configuration/ConfigMigrations.java \
