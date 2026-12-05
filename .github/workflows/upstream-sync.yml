@@ -133,6 +133,8 @@ jobs:
               core/src/main/java/org/geysermc/geyser/configuration/ConfigMigrations.java \
               core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java \
               core/src/main/java/org/geysermc/geyser/network/CIDRMatcher.java \
+              core/src/main/java/org/geysermc/geyser/network/RaknetServer.java \
+              core/src/main/java/org/geysermc/geyser/network/netty/BedrockEncryptionControl.java \
               core/src/main/java/org/geysermc/geyser/util/LoginEncryptionUtils.java \
               core/src/test/java/org/geysermc/geyser/configuration/ConfigLoaderTest.java
 
@@ -140,6 +142,7 @@ jobs:
             # If EduGeyser has its own file at one of these paths, restore that version.
             for path in \
               core/src/main/java/org/geysermc/geyser/network/bedrock/nethernet \
+              core/src/main/java/org/geysermc/geyser/network/nethernet \
               core/src/main/java/org/geysermc/geyser/command/defaults/NetherNetCommand.java \
               core/src/test/java/org/geysermc/geyser/network/bedrock/nethernet \
               core/src/test/java/org/geysermc/geyser/dump/DumpSecretsTest.java \
