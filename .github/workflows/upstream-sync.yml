@@ -140,6 +140,9 @@ jobs:
               gradle/libs.versions.toml \
               bootstrap/mod/fabric/build.gradle.kts \
               bootstrap/mod/neoforge/build.gradle.kts \
+              build-logic/build.gradle.kts \
+              build-logic/src/main/kotlin/geyser.modded-conventions.gradle.kts \
+              build-logic/src/main/kotlin/geyser.modrinth-uploading-conventions.gradle.kts \
               core/src/main/java/org/geysermc/geyser/network/netty/BedrockEncryptionControl.java \
               core/src/main/java/org/geysermc/geyser/util/LoginEncryptionUtils.java \
               core/src/test/java/org/geysermc/geyser/configuration/ConfigLoaderTest.java
