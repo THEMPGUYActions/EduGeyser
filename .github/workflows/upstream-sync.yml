@@ -167,6 +167,7 @@ jobs:
               gradle/libs.versions.toml \
               bootstrap/mod/fabric/build.gradle.kts \
               bootstrap/mod/neoforge/build.gradle.kts \
+              bootstrap/bungeecord/src/main/java/org/geysermc/geyser/platform/bungeecord/GeyserBungeePlugin.java \
               build-logic/build.gradle.kts \
               build-logic/src/main/kotlin/geyser.modded-conventions.gradle.kts \
               build-logic/src/main/kotlin/geyser.modrinth-uploading-conventions.gradle.kts \
