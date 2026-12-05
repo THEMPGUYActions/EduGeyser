@@ -177,7 +177,9 @@ jobs:
               core/src/test/java/org/geysermc/geyser/configuration/ConfigLoaderTest.java \
               core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetPipelineTest.java \
               core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetConnectionGateTest.java \
-              core/src/test/java/org/geysermc/geyser/dump/DumpCensorTest.java
+              core/src/test/java/org/geysermc/geyser/dump/DumpCensorTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetCertificateManagerTest.java \
+              core/src/test/java/org/geysermc/geyser/scoreboard/network/ScoreboardIssueTests.java
 
             # Remove Geyser-added paths only when EduGeyser did not already own them.
             # If EduGeyser has its own file at one of these paths, restore that version.
@@ -199,6 +201,13 @@ jobs:
               core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetAddressingTest.java \
               core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetNxsLifecycleTest.java \
               core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetJoinLogTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/PlayFabTokenManagerTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetSecretTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/XboxSignalingTokensTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetPortPropertiesTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetProxiesTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetRateLimitedLogTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetManualTlsSourceTest.java \
               core/src/test/java/org/geysermc/geyser/network/bedrock/LoginPacketHandlerTest.java \
               core/src/test/java/org/geysermc/geyser/education \
               core/src/main/java/org/geysermc/geyser/registry/loader/MapDecorationsLoader.java \
