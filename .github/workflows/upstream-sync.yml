@@ -222,6 +222,7 @@ jobs:
             git commit -m "Apply upstream secret-censoring improvements"
           fi
 
+      # Revalidate after source compatibility updates to the preserved click plan.
       - name: Detect actual tree changes
         id: result
         env:
