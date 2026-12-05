@@ -124,7 +124,8 @@ jobs:
             echo "preserved=true" >> "$GITHUB_OUTPUT"
             echo "::notice::Found Geyser's separate NetherNet implementation; retaining EduGeyser's existing transport stack."
 
-            git restore --source="$BASELINE" --staged --worktree -- \
+            # Retain fork mod-build helpers: Modrinth artifact naming and multi-dependency shading exclusions.
+          git restore --source="$BASELINE" --staged --worktree -- \
               .github/workflows/build.yml \
               core/src/main/java/org/geysermc/geyser/Constants.java \
               core/src/main/java/org/geysermc/geyser/level/BedrockMapIcon.java \
