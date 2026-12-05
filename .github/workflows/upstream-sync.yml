@@ -208,6 +208,10 @@ jobs:
               core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetProxiesTest.java \
               core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetRateLimitedLogTest.java \
               core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetManualTlsSourceTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetIdentityFileTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetKeyFilesTest.java \
+              core/src/test/java/org/geysermc/geyser/network/bedrock/InvalidPacketHandlerTest.java \
+              core/src/test/java/org/geysermc/geyser/configuration/EnvironmentOverridesTest.java \
               core/src/test/java/org/geysermc/geyser/network/bedrock/LoginPacketHandlerTest.java \
               core/src/test/java/org/geysermc/geyser/education \
               core/src/main/java/org/geysermc/geyser/registry/loader/MapDecorationsLoader.java \
