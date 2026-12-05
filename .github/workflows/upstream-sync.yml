@@ -70,6 +70,13 @@ jobs:
                     return 1
                   fi
                   ;;
+                core/src/main/java/org/geysermc/geyser/network/bedrock/nethernet/NetherNetChannelInitialiser.java)
+                  # Geyser's RakNet-free NetherNet transport is incompatible with
+                  # EduGeyser's Education NetherNet implementation. Keep the fork deletion;
+                  # the preservation step below removes the rest of Geyser's transport files.
+                  git rm -- "$path"
+                  found=true
+                  ;;
                 *)
                   echo "::error::Unexpected merge conflict: $path"
                   return 1
