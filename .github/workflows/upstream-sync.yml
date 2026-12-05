@@ -136,6 +136,16 @@ jobs:
               core/src/main/java/org/geysermc/geyser/network/ConnectionRequests.java \
               core/src/main/java/org/geysermc/geyser/network/JoinAddress.java \
               core/src/main/java/org/geysermc/geyser/network/BedrockPingHandler.java \
+              core/src/main/java/org/geysermc/geyser/network/bedrock/UpstreamPacketHandler.java \
+              core/src/main/java/org/geysermc/geyser/session/cache/ComponentCache.java \
+              core/src/main/java/org/geysermc/geyser/inventory/click/ClickPlan.java \
+              core/src/main/java/org/geysermc/geyser/network/bedrock/InvalidPacketHandler.java \
+              core/src/main/java/org/geysermc/geyser/registry/populator/DataComponentRegistryPopulator.java \
+              core/src/main/java/org/geysermc/geyser/registry/PacketTranslatorRegistry.java \
+              core/src/main/java/org/geysermc/geyser/translator/protocol/bedrock/entity/player/BedrockEmoteTranslator.java \
+              core/src/main/java/org/geysermc/geyser/translator/protocol/java/level/JavaMapItemDataTranslator.java \
+              core/src/main/java/org/geysermc/geyser/translator/protocol/java/JavaStartConfigurationTranslator.java \
+              core/src/main/java/org/geysermc/geyser/translator/protocol/java/entity/player/JavaPlayerPositionTranslator.java \
               core/src/main/java/org/geysermc/geyser/command/CommandRegistry.java \
               core/src/main/java/org/geysermc/geyser/command/defaults/ConnectionTestCommand.java \
               core/src/main/java/org/geysermc/geyser/command/defaults/HelpCommand.java \
