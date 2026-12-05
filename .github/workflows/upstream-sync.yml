@@ -174,7 +174,10 @@ jobs:
               build-logic/src/main/kotlin/extensions.kt \
               core/src/main/java/org/geysermc/geyser/network/netty/BedrockEncryptionControl.java \
               core/src/main/java/org/geysermc/geyser/util/LoginEncryptionUtils.java \
-              core/src/test/java/org/geysermc/geyser/configuration/ConfigLoaderTest.java
+              core/src/test/java/org/geysermc/geyser/configuration/ConfigLoaderTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetPipelineTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetConnectionGateTest.java \
+              core/src/test/java/org/geysermc/geyser/dump/DumpCensorTest.java
 
             # Remove Geyser-added paths only when EduGeyser did not already own them.
             # If EduGeyser has its own file at one of these paths, restore that version.
@@ -184,6 +187,20 @@ jobs:
               core/src/main/java/org/geysermc/geyser/network/nethernet \
               core/src/main/java/org/geysermc/geyser/command/defaults/NetherNetCommand.java \
               core/src/test/java/org/geysermc/geyser/network/bedrock/nethernet \
+              core/src/test/java/org/geysermc/geyser/util/LoginEncryptionUtilsTest.java \
+              core/src/test/java/org/geysermc/geyser/command/defaults/NetherNetCommandTest.java \
+              core/src/test/java/org/geysermc/geyser/registry/loader/ParticleTypesRegistryLoaderTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetNxsTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetServerTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetTlsFilesTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/GameOutcomeReporterTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetPingSnapshotsTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetDebugLoggingTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetAddressingTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetNxsLifecycleTest.java \
+              core/src/test/java/org/geysermc/geyser/network/nethernet/NetherNetJoinLogTest.java \
+              core/src/test/java/org/geysermc/geyser/network/bedrock/LoginPacketHandlerTest.java \
+              core/src/test/java/org/geysermc/geyser/education \
               core/src/main/java/org/geysermc/geyser/registry/loader/MapDecorationsLoader.java \
               core/src/main/java/org/geysermc/geyser/level/particle/ParticleMapping.java \
               core/src/main/java/org/geysermc/geyser/network/bedrock/LoginPacketHandler.java \
