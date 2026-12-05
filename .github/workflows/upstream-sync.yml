@@ -156,6 +156,7 @@ jobs:
               core/src/main/java/org/geysermc/geyser/registry/loader/ParticleTypesRegistryLoader.java \
               core/src/main/java/org/geysermc/geyser/translator/protocol/java/level/JavaLevelParticlesTranslator.java \
               core/src/main/java/org/geysermc/geyser/translator/protocol/java/level/JavaExplodeTranslator.java \
+              core/src/main/java/org/geysermc/geyser/translator/protocol/java/entity/JavaAddEntityTranslator.java \
               core/src/main/java/org/geysermc/geyser/configuration/ConfigMigrations.java \
               core/src/main/java/org/geysermc/geyser/configuration/ConfigLoader.java \
               core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java \
