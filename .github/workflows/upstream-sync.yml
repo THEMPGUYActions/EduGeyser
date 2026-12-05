@@ -138,6 +138,8 @@ jobs:
               core/src/main/java/org/geysermc/geyser/network/BedrockPingHandler.java \
               core/src/main/java/org/geysermc/geyser/command/CommandRegistry.java \
               core/src/main/java/org/geysermc/geyser/command/defaults/ConnectionTestCommand.java \
+              core/src/main/java/org/geysermc/geyser/command/defaults/HelpCommand.java \
+              core/src/main/java/org/geysermc/geyser/extension/GeyserExtensionLoader.java \
               core/src/main/java/org/geysermc/geyser/translator/inventory/InventoryTranslator.java \
               core/src/main/java/org/geysermc/geyser/registry/Registries.java \
               core/src/main/java/org/geysermc/geyser/registry/type/ParticleMapping.java \
