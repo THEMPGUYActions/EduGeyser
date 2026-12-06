@@ -35,6 +35,7 @@ import org.cloudburstmc.protocol.bedrock.codec.v2168.Bedrock_v2168;
 import org.cloudburstmc.protocol.bedrock.codec.v2168.Bedrock_v2168_hotfix4;
 import org.cloudburstmc.protocol.bedrock.codec.v2169.Bedrock_v2169;
 import org.cloudburstmc.protocol.bedrock.codec.v2193.Bedrock_v2193;
+import org.cloudburstmc.protocol.bedrock.codec.v2225.Bedrock_v2225;
 import org.cloudburstmc.protocol.bedrock.netty.codec.packet.BedrockPacketCodec;
 import org.geysermc.geyser.api.util.MinecraftVersion;
 import org.geysermc.geyser.impl.MinecraftVersionImpl;
@@ -94,12 +95,13 @@ public final class GameProtocol {
         register(Bedrock_v2168_hotfix4.CODEC, "26.40", "26.41", "26.42", "26.43", "26.44");
         register(Bedrock_v2169.CODEC, "26.45");
         register(Bedrock_v2193.CODEC, "26.50", "26.51", "26.52");
+        register(Bedrock_v2225.CODEC, "26.60", "26.61", "26.62", "26.63");
 
         MinecraftVersion latestBedrock = SUPPORTED_BEDROCK_VERSIONS.getLast();
         DEFAULT_BEDROCK_VERSION = latestBedrock.versionString();
         DEFAULT_BEDROCK_PROTOCOL = latestBedrock.protocolVersion();
 
-        registerEducation(Bedrock_v1002.EDUCATION_CODEC, "26.30 Preview", "26.32");
+        registerEducation(Bedrock_v1002.EDUCATION_CODEC, "26.30 Preview", "26.32", "26.33", "26.33 Preview");
     }
 
     /**
@@ -214,6 +216,10 @@ public final class GameProtocol {
 
     public static boolean is26_50orHigher(int protocolVersion) {
         return protocolVersion >= Bedrock_v2193.CODEC.getProtocolVersion();
+    }
+
+    public static boolean is26_60orHigher(int protocolVersion) {
+        return protocolVersion >= Bedrock_v2225.CODEC.getProtocolVersion();
     }
 
     /**

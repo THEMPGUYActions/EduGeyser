@@ -296,6 +296,27 @@ public class Entity implements GeyserEntity {
     }
 
     /**
+     * Clears this entity's vehicle.
+     */
+    public void stopRiding(Entity previousVehicle) {
+        setVehicle(null);
+
+        // stopRiding gets called on the entity leaving the vehicle and not the rider
+        // current scenario is a happy ghast dismounting a minecart (e.g. on broken cart or dismount or activator rail),
+        // while being ridden by a player. When the PLAYER dismounts, stopRiding is called on the player.. which isn't a ClientVehicle
+        // java backends only send rotation data for passengers (excluding pos), so Geyser would just store the pos
+        // of the entity before it started riding... (for all but client authoritative entities this is ok).
+        // For client vehicles (assuming the player is still riding it), geyser simulates the entity but ignores server
+        // position updates... consequently initial movement packets would come from that old previous position,
+        // ... et voila! "moved too quickly" in the logs.
+        // Simple fix here, move the vehicle to the previous vehicle pos and it's fine
+        if (this instanceof ClientVehicle clientVehicle && clientVehicle.shouldSimulateMovement()) {
+            setPosition(previousVehicle.position());
+            clientVehicle.getVehicleComponent().moveAbsolute(previousVehicle.position().toDouble());
+        }
+    }
+
+    /**
      * Despawns the entity
      */
     public void despawnEntity() {
@@ -303,7 +324,7 @@ public class Entity implements GeyserEntity {
 
         for (Entity passenger : passengers) { // Make sure all passengers on the despawned entity are updated
             if (passenger == null) continue;
-            passenger.setVehicle(null);
+            passenger.stopRiding(this);
             passenger.setFlag(EntityFlag.RIDING, false);
             passenger.updateBedrockMetadata();
 
@@ -377,6 +398,8 @@ public class Entity implements GeyserEntity {
                 moveEntityPacket.setHeadYaw(headYaw);
                 moveEntityPacket.getFlags().add(MoveEntityDeltaPacket.Flag.HAS_HEAD_YAW);
             }
+            // Since 26.40 the ground state is its own field instead of that flag
+            moveEntityPacket.setOnGround(isOnGround);
             if (isOnGround) {
                 moveEntityPacket.getFlags().add(MoveEntityDeltaPacket.Flag.ON_GROUND);
             }
@@ -418,10 +441,20 @@ public class Entity implements GeyserEntity {
      * @param yaw The new yaw of the entity.
      * @param pitch The new pitch of the entity.
      * @param isOnGround Whether the entity is currently on the ground.
+     * @param snap Whether the entity moves there at once rather than interpolated, which the
+     *             Bedrock client gets as a teleport.
      */
-    public void teleport(Vector3f position, float yaw, float pitch, boolean isOnGround) {
+    public void teleport(Vector3f position, float yaw, float pitch, boolean isOnGround, boolean snap) {
         // teleport will always set the headYaw to yaw
-        moveAbsolute(position, yaw, pitch, yaw, isOnGround, false);
+        moveAbsolute(position, yaw, pitch, yaw, isOnGround, snap);
+    }
+
+    /**
+     * Where the server has this entity: the target of a running interpolation, otherwise its
+     * position. Server moves relative to the entity build on this.
+     */
+    public Vector3f serverPosition() {
+        return position;
     }
 
     /**

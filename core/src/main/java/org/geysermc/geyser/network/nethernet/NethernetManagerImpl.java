@@ -25,29 +25,44 @@
 
 package org.geysermc.geyser.network.nethernet;
 
-import io.netty.channel.DefaultEventLoopGroup;
+import io.github.sendablemetatype.netty.channel.nethernet.engine.IceEndpoint;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.local.LocalIoHandler;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import org.checkerframework.checker.nullness.qual.NonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.api.network.NethernetManager;
+
+import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Implementation of {@link NethernetManager} that wraps {@link NetherNetServer}.
  * All state transitions are synchronized to prevent concurrent start/stop races.
+ *
+ * Owns the player threads every NetherNet session ticks on, so they outlive a
+ * stop and start through the API; Geyser's shutdown releases them.
  */
 public class NethernetManagerImpl implements NethernetManager {
+    /** How long {@link #iceSockets()} waits for the engine's answer. */
+    private static final Duration ICE_SOCKETS_WAIT = Duration.ofSeconds(2);
 
     private final GeyserImpl geyser;
-    private final DefaultEventLoopGroup playerEventLoopGroup;
+    private final EventLoopGroup playerEventLoopGroup;
     private final String connectionId;
     private final String playfabCustomId;
     private final String playfabDeviceId;
     private final Object lock = new Object();
     private volatile NetherNetServer server;
 
-    public NethernetManagerImpl(GeyserImpl geyser, DefaultEventLoopGroup playerEventLoopGroup,
-                                String connectionId, String playfabCustomId, String playfabDeviceId) {
+    public NethernetManagerImpl(GeyserImpl geyser, String connectionId, String playfabCustomId, String playfabDeviceId) {
         this.geyser = geyser;
-        this.playerEventLoopGroup = playerEventLoopGroup;
+        this.playerEventLoopGroup = new MultiThreadIoEventLoopGroup(new DefaultThreadFactory("Geyser player thread"),
+                LocalIoHandler.newFactory());
         this.connectionId = connectionId;
         this.playfabCustomId = playfabCustomId;
         this.playfabDeviceId = playfabDeviceId;
@@ -116,10 +131,53 @@ public class NethernetManagerImpl implements NethernetManager {
         return s != null ? s.getPmsgId() : null;
     }
 
+    /** Where the running server takes ICE traffic, or null when it is not running. */
+    public @Nullable InetSocketAddress iceAddress() {
+        NetherNetServer s = server;
+        return s != null ? s.iceAddress() : null;
+    }
+
+    /** Where the running server serves HTTP signaling, or null when it is not running or HTTP signaling failed. */
+    public @Nullable InetSocketAddress httpSignalingAddress() {
+        NetherNetServer s = server;
+        return s != null ? s.httpSignalingAddress() : null;
+    }
+
+    /** What the running server's answers announce, or null when it is not running. */
+    public NetherNetServer.@Nullable Announced announced() {
+        NetherNetServer s = server;
+        return s != null ? s.announced() : null;
+    }
+
+    /** The running server's NXS, or null when it is not running or the signaling mode has none. */
+    public @Nullable NetherNetNxs nxs() {
+        NetherNetServer s = server;
+        return s != null ? s.nxs() : null;
+    }
+
     /**
-     * Called during Geyser shutdown to release all Nethernet resources.
+     * What the running server's shared ICE port holds now: the local addresses it is open on and those it could not
+     * be opened on, see {@link NetherNetServer#iceSockets()}. The engine answers on its own thread, so actions on the
+     * result must not block.
+     *
+     * @return completes with the sockets, with none when the server is not running; fails with the engine's reason,
+     *         or with a {@link java.util.concurrent.TimeoutException} if the engine did not answer within
+     *         {@link #ICE_SOCKETS_WAIT}
+     */
+    public CompletableFuture<IceEndpoint.Sockets> iceSockets() {
+        NetherNetServer s = server;
+        if (s == null) {
+            return CompletableFuture.completedFuture(IceEndpoint.Sockets.NONE);
+        }
+        return s.iceSockets().toCompletableFuture().orTimeout(ICE_SOCKETS_WAIT.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Called during Geyser shutdown to release all Nethernet resources,
+     * the player threads included.
      */
     public void shutdown() {
         stop();
+        playerEventLoopGroup.shutdownGracefully(100, 500, TimeUnit.MILLISECONDS).syncUninterruptibly();
     }
 }
