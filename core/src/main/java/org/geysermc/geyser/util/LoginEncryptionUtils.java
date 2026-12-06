@@ -25,9 +25,6 @@
 
 package org.geysermc.geyser.util;
 
-import io.github.sendablemetatype.netty.channel.nethernet.nxs.admission.AdmissionPrincipal;
-import io.github.sendablemetatype.netty.util.nethernet.TransportIdentityBinding;
-import io.netty.channel.Channel;
 import net.raphimc.minecraftauth.msa.model.MsaDeviceCode;
 import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec;
 import org.cloudburstmc.protocol.bedrock.data.auth.AuthPayload;
@@ -48,6 +45,7 @@ import org.geysermc.cumulus.response.result.ValidFormResponseResult;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.network.bedrock.CodecProcessor;
 import org.geysermc.geyser.network.bedrock.GameProtocol;
+import org.geysermc.geyser.network.netty.BedrockEncryptionControl;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.session.auth.AuthData;
 import org.geysermc.geyser.session.auth.BedrockClientData;
@@ -55,14 +53,17 @@ import org.geysermc.geyser.text.ChatColor;
 import org.geysermc.geyser.text.GeyserLocale;
 import org.jose4j.lang.JoseException;
 
+import javax.crypto.SecretKey;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.security.ProviderException;
+import java.security.KeyPair;
 import java.security.PublicKey;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 
 public class LoginEncryptionUtils {
+    private static boolean HAS_SENT_ENCRYPTION_MESSAGE = false;
+
     /**
      * The identity ChainValidationResult derives for a chain whose xid claim is
      * empty: UUID.nameUUIDFromBytes("pocket-auth-1-xuid:" + xid). Education
@@ -72,14 +73,11 @@ public class LoginEncryptionUtils {
     private static final UUID EMPTY_XID_IDENTITY =
             UUID.nameUUIDFromBytes("pocket-auth-1-xuid:".getBytes(StandardCharsets.UTF_8));
 
-    /**
-     * Validates a Bedrock login and records the player's identity on the session. An Education client
-     * then gets the handshake that carries its server token. Nothing waits for an answer: the login is
-     * done when this returns with the session open, and refused when the session is closed.
-     */
-    public static void validateLogin(GeyserSession session, LoginPacket loginPacket) {
-        AuthPayload authPayload = loginPacket.getAuthPayload();
-        String jwt = loginPacket.getClientJwt();
+    public static void encryptPlayerConnection(GeyserSession session, LoginPacket loginPacket) {
+        encryptConnectionWithCert(session, loginPacket.getAuthPayload(), loginPacket.getClientJwt());
+    }
+
+    private static void encryptConnectionWithCert(GeyserSession session, AuthPayload authPayload, String jwt) {
         try {
             GeyserImpl geyser = session.getGeyser();
 
@@ -100,22 +98,15 @@ public class LoginEncryptionUtils {
             Long rawIssuedAt = (Long) result.rawIdentityClaims().get("iat");
             long issuedAt = rawIssuedAt != null ? rawIssuedAt : -1;
 
-            // Certificate chains only come from Education clients, whose skins
-            // are uploaded through the signing relay instead.
             if (authPayload instanceof TokenPayload tokenPayload) {
                 session.setToken(tokenPayload.getToken());
-            } else if (!(authPayload instanceof CertificateChainPayload)) {
+            } else if (authPayload instanceof CertificateChainPayload certificateChainPayload) {
+                session.setCertChainData(certificateChainPayload.getChain());
+            } else {
                 GeyserImpl.getInstance().getLogger().warning("Unknown auth payload! Skin uploading will not work");
             }
 
             PublicKey identityPublicKey = result.identityClaims().parsedIdentityPublicKey();
-
-            // A proxy re-signs the login with its own key, so the key only lines up for a direct client;
-            // a forwarded login spends the binding below, once its forwarded fields are accepted
-            boolean forwarded = forwardedThroughProxy(session);
-            if (!forwarded && !transportAcceptsLoginKey(session, identityPublicKey)) {
-                return;
-            }
 
             byte[] clientDataPayload = EncryptionUtils.verifyClientData(jwt, identityPublicKey);
             if (clientDataPayload == null) {
@@ -138,15 +129,15 @@ public class LoginEncryptionUtils {
             }
 
             // Handle Education Edition: verify the MESS-signed server token echoed in the EduTokenChain JWT
-            String serverToken = null;
             if (isEducationClient) {
                 session.setEducationClient(true);
 
                 String eduTokenChain = data.getEduTokenChain();
+                String serverToken;
                 try {
                     serverToken = EncryptionUtils.extractServerTokenFromEduTokenChain(eduTokenChain);
                 } catch (JoseException e) {
-                    // Stays null, which the validation below refuses
+                    serverToken = null;
                 }
                 EducationTokenValidationResult tokenResult = EncryptionUtils.validateEducationToken(serverToken);
 
@@ -184,7 +175,7 @@ public class LoginEncryptionUtils {
             String xuid = isEducationClient && session.getEducationServerToken() != null
                     ? session.getEducationServerToken().split("\\|")[1]
                     : extraData.xuid;
-            if (forwarded) {
+            if (geyser.config().advanced().bedrock().useWaterdogpeForwarding()) {
                 String waterdogIp = data.getWaterdogIp();
                 String waterdogXuid = data.getWaterdogXuid();
                 if (waterdogXuid != null && !waterdogXuid.isBlank() && waterdogIp != null && !waterdogIp.isBlank()) {
@@ -192,9 +183,6 @@ public class LoginEncryptionUtils {
                     session.getUpstream().setInetAddress(new InetSocketAddress(waterdogIp, 0));
                 } else {
                     session.disconnect("Did not receive IP and xuid forwarded from the proxy!");
-                    return;
-                }
-                if (!transportAcceptsForwardedLogin(session)) {
                     return;
                 }
             }
@@ -225,8 +213,17 @@ public class LoginEncryptionUtils {
             // Thanks 26.44, we love protocol bumps without protocol version bumps
             CodecProcessor.updateCodec(session.getUpstream(), data.getGameVersion());
 
-            if (isEducationClient) {
-                sendEducationHandshake(session, serverToken);
+            try {
+                boolean enableEncryption = !BedrockEncryptionControl.isEncryptionDisabled(
+                        session.getUpstream().getSession().getPeer().getChannel());
+                startEncryptionHandshake(session, identityPublicKey, enableEncryption);
+            } catch (Throwable e) {
+                // An error can be thrown on older Java 8 versions about an invalid key
+                if (geyser.config().debugMode()) {
+                    e.printStackTrace();
+                }
+
+                sendEncryptionFailedMessage(geyser);
             }
         } catch (Exception ex) {
             session.disconnect("disconnectionScreen.internalError.cantConnect");
@@ -234,94 +231,30 @@ public class LoginEncryptionUtils {
         }
     }
 
-    /**
-     * Whether the login comes through WaterdogPE ("use-waterdogpe-forwarding"), so the proxy's address
-     * and XUID fields apply and the proxy's own key stands in for the player's. Never on a connection
-     * NXS admitted: the signaling service hands its tokens to players, never to the proxy, so a login
-     * there is the player's own and has to be signed with the key the service admitted, whatever the
-     * setting. Taking forwarded fields there would let anyone holding a token claim another player's
-     * XUID. Upstream Geyser spends an NXS binding on the forwarded path too (5f32ee9b8).
-     */
-    static boolean forwardedThroughProxy(GeyserSession session) {
-        Channel channel = session.getUpstream().getSession().getPeer().getChannel();
-        return session.getGeyser().config().advanced().bedrock().useWaterdogpeForwarding()
-                && channel.attr(AdmissionPrincipal.KEY).get() == null;
-    }
+    private static void startEncryptionHandshake(GeyserSession session, PublicKey key,
+                                                 boolean enableEncryption) throws Exception {
+        KeyPair serverKeyPair = EncryptionUtils.createKeyPair();
+        byte[] token = EncryptionUtils.generateRandomToken();
 
-    /**
-     * Checks the login's identity key against the key the NetherNet offer proved. Bedrock encryption,
-     * whose key exchange would bind the login to its key, never runs (DTLS secures NetherNet), so
-     * without this a Login captured from another player could be replayed over a new connection.
-     * Real clients sign the Login with the offer's key on every path, Education included (captured
-     * 2026-11-05). A connection whose offer proved no key passes; one that is not NetherNet is
-     * refused. Not used for a login WaterdogPE forwarded, see {@link #forwardedThroughProxy}.
-     *
-     * @return whether the login may go on; if not, the session is being disconnected
-     */
-    static boolean transportAcceptsLoginKey(GeyserSession session, PublicKey identityPublicKey) {
-        Channel channel = session.getUpstream().getSession().getPeer().getChannel();
-        return admitted(session, TransportIdentityBinding.verifyLogin(channel, identityPublicKey),
-                "The login is not signed with the key this connection was opened with.");
-    }
-
-    /**
-     * Admits a login WaterdogPE forwarded (use-waterdogpe-forwarding) by spending the NetherNet
-     * binding. The proxy re-signs the login with its own key, so it never matches the key the offer
-     * proved; the proxy vouches for the player instead, and the address and XUID it forwarded have
-     * been accepted before this. Spending the binding still lets one login through per connection.
-     * Upstream Geyser does the same (d01ef5b6c, 5f32ee9b8), but admits a connection that is not
-     * NetherNet, which its RakNet listener authenticates; here the proxy connects over NetherNet
-     * too, so such a connection is refused as on the direct path.
-     *
-     * @return whether the login may go on; if not, the session is being disconnected
-     */
-    static boolean transportAcceptsForwardedLogin(GeyserSession session) {
-        Channel channel = session.getUpstream().getSession().getPeer().getChannel();
-        return admitted(session, TransportIdentityBinding.acceptForwardedIdentity(channel),
-                "This connection already carried a login.");
-    }
-
-    private static boolean admitted(GeyserSession session, TransportIdentityBinding.Result binding, String refusal) {
-        return switch (binding) {
-            case ACCEPTED, UNBOUND -> true;
-            case MISMATCH, SPENT -> {
-                session.getGeyser().getLogger().debug("Login refused by the NetherNet transport (" + binding + ")");
-                session.disconnect(refusal);
-                yield false;
-            }
-            // NetherNet is the only Bedrock transport, a proxy's connection included, and NetworkM
-            // counts a NetherNet connection that lacks a binding as UNBOUND. So this connection did
-            // not come through the NetherNet endpoint, and nothing ties the login to it.
-            case NOT_NETHERNET -> {
-                session.getGeyser().getLogger().warning("Refused a Bedrock login on a connection that is not NetherNet");
-                session.disconnect("disconnectionScreen.internalError.cantConnect");
-                yield false;
-            }
-        };
-    }
-
-    /**
-     * Sends an Education client the handshake that carries its verified server token. Education
-     * clients require it, on NetherNet too. The JWT keeps the shape of the encryption handshake (a
-     * fresh key pair and a salt), but encryption stays off: DTLS secures NetherNet. Nothing waits
-     * for the client's answer, which {@link CodecProcessor} decodes as an empty packet that has no
-     * effect.
-     */
-    private static void sendEducationHandshake(GeyserSession session, String serverToken) {
-        String jwt;
-        try {
-            jwt = EncryptionUtils.createHandshakeJwt(EncryptionUtils.createKeyPair(),
-                    EncryptionUtils.generateRandomToken(), serverToken);
-        } catch (JoseException | ProviderException e) {
-            session.getGeyser().getLogger().error("Could not sign the login handshake for Education client "
-                    + session.bedrockUsername(), e);
-            session.disconnect("disconnectionScreen.internalError.cantConnect");
-            return;
-        }
+        String signedToken = session.isEducationClient() ? session.getEducationServerToken() : null;
+        String jwt = EncryptionUtils.createHandshakeJwt(serverKeyPair, token, signedToken);
 
         ServerToClientHandshakePacket packet = new ServerToClientHandshakePacket();
         packet.setJwt(jwt);
         session.sendUpstreamPacketImmediately(packet);
+
+        if (enableEncryption) {
+            SecretKey encryptionKey = EncryptionUtils.getSecretKey(serverKeyPair.getPrivate(), key, token);
+            session.getUpstream().getSession().enableEncryption(encryptionKey);
+        }
+    }
+
+    private static void sendEncryptionFailedMessage(GeyserImpl geyser) {
+        if (!HAS_SENT_ENCRYPTION_MESSAGE) {
+            geyser.getLogger().warning(GeyserLocale.getLocaleStringLog("geyser.network.encryption.line_1"));
+            geyser.getLogger().warning(GeyserLocale.getLocaleStringLog("geyser.network.encryption.line_2", "https://geysermc.org/supported_java"));
+            HAS_SENT_ENCRYPTION_MESSAGE = true;
+        }
     }
 
     public static void buildAndShowLoginWindow(GeyserSession session) {

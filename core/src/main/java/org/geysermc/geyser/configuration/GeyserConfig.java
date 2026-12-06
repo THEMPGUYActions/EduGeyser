@@ -45,7 +45,6 @@ import org.spongepowered.configurate.objectmapping.meta.Comment;
 
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 
 @ConfigSerializable
@@ -125,129 +124,6 @@ public interface GeyserConfig {
     }
 
     @ConfigSerializable
-    interface SignalingConfig {
-        @Comment("""
-            How players find this server besides Xbox signaling (join codes, connection IDs and friend list joins),
-            which is always on.
-            "builtin": Geyser runs HTTP signaling itself on the TCP port below. Players who add this server by address
-            and the Education server list connect there. It cannot run on the Java server's port (as with
-            "clone-remote-port"); Geyser then logs an error and does not switch to the signaling service by itself.
-            "nxs": Geyser registers this server with the signaling service in "nxs.endpoint" below, and players join
-            through the addresses that service hands out. HTTP signaling does not run, so players who add this server
-            by its own address and the Education server list cannot join.
-            "hybrid": "builtin" and "nxs" at the same time.""")
-        default Mode mode() {
-            return Mode.BUILTIN;
-        }
-
-        void mode(Mode mode);
-
-        @Comment("""
-            The TCP port for HTTP signaling, which players adding this server by address and the Education server list
-            connect to. 0 uses the Bedrock "port". Set this to a second TCP port from your host when the Java server
-            holds the TCP side of the Bedrock port, as it does with "clone-remote-port".""")
-        @DefaultNumeric(0)
-        @NumericRange(from = 0, to = 65535)
-        int port();
-
-        void port(int port);
-
-        @Comment("""
-            The addresses sent to joining players for the NetherNet connection, however they join,
-            e.g. play.example.com, 198.51.100.1 or [2001:db8::1]:19133. If no port is given, the NetherNet UDP port is used.
-            A host name is looked up when NetherNet starts, and NetherNet stops if it does not resolve.
-            You can list an address this machine does not have, such as your public IP, if your router forwards
-            the NetherNet UDP port to this machine. You need to set up the port forwarding yourself.
-            Listing any address turns "stun-discovery" off for HTTP and Xbox signaling.
-            Leave empty to use this machine's own addresses, plus the public address found with "stun-discovery".""")
-        @AsteriskSerializer.Asterisk
-        default List<String> advertiseAddresses() {
-            return List.of();
-        }
-
-        @Comment("""
-            Finds this server's public address by asking public STUN servers from the NetherNet UDP port, when
-            "advertise-addresses" is empty. Players on other networks need that address when this server is behind a
-            router, and joins over Xbox signaling (join codes, connection IDs and friend list joins) do not say which
-            address the player reached. In the "nxs" and "hybrid" modes the signaling service uses this too, with its own
-            STUN servers.""")
-        @DefaultBoolean(true)
-        boolean stunDiscovery();
-
-        void stunDiscovery(boolean stunDiscovery);
-
-        @Comment("Settings for built-in signaling, the HTTP signaling this server runs itself. Only used in the \"builtin\" and \"hybrid\" modes.")
-        BuiltinConfig builtin();
-
-        @Comment("Settings for the signaling service. Only used in the \"nxs\" and \"hybrid\" modes.")
-        NxsConfig nxs();
-
-        enum Mode {
-            BUILTIN,
-            NXS,
-            HYBRID;
-
-            /** Whether HTTP signaling runs. */
-            public boolean builtin() {
-                return this == BUILTIN || this == HYBRID;
-            }
-
-            /** Whether this server registers with the signaling service. */
-            public boolean nxs() {
-                return this == NXS || this == HYBRID;
-            }
-        }
-
-        @ConfigSerializable
-        interface BuiltinConfig {
-            @Comment("""
-                Your own certificate for HTTP signaling over HTTPS. Players who connect over HTTPS do not see the trust prompt.
-                Plain HTTP stays on for players whose HTTPS connection fails.
-                Leave "certificate" empty to use "cert.pem" and "key.pem" in the "nethernet" folder if both exist,
-                or else a certificate for this server's public IP address that Geyser gets from Let's Encrypt.""")
-            HttpsConfig https();
-
-            @ConfigSerializable
-            interface HttpsConfig {
-                @Comment("""
-                    Path to a TLS certificate, relative to the folder of this config. This can be a PEM chain (put its key in
-                    "private-key") or a PKCS12 file (leave "private-key" empty). Geyser reloads it when the file changes.""")
-                @DefaultString()
-                String certificate();
-
-                @Comment("Path to the PEM private key for \"certificate\". Leave empty if \"certificate\" is a PKCS12 file.")
-                @DefaultString()
-                String privateKey();
-
-                @Comment("""
-                    Password for the PKCS12 file, or for the PEM private key if it is encrypted. Leave empty if there is none.
-                    To read it from a file, which is safer than writing it here, give the file's path instead: "file:/path/to/password",
-                    or the path alone if it starts with "/", "./" or "../" or is absolute. A relative path is relative to the folder
-                    of this config.""")
-                @DefaultString()
-                @AsteriskSerializer.Secret
-                String password();
-            }
-        }
-
-        @ConfigSerializable
-        interface NxsConfig {
-            @Comment("""
-                Access token for the signaling service. Leave empty to register without an account.
-                To read it from a file, which is safer than writing it here, give the file's path instead: "file:/path/to/token",
-                or the path alone if it starts with "/", "./" or "../" or is absolute. A relative path is relative to the
-                "nethernet" folder next to this config.""")
-            @DefaultString()
-            @AsteriskSerializer.Secret
-            String token();
-
-            @Comment("Address of the signaling service (NXS).")
-            @DefaultString("https://agent.warden.cloud")
-            String endpoint();
-        }
-    }
-
-    @ConfigSerializable
     interface BedrockConfig extends BedrockListener {
         @Comment("""
                 The IP address that Geyser will bind on to listen for incoming Bedrock connections.
@@ -259,74 +135,27 @@ public interface GeyserConfig {
         String address();
 
         @Comment("""
-            The port that Geyser listens on for Bedrock players, on both TCP and UDP. Open and forward both.
-            TCP carries HTTP signaling, which direct connections and joins from the Education server list need.
-            UDP carries every player's NetherNet traffic, joins over Xbox signaling (join codes, connection IDs and
-            friend list joins) included.
-            "webrtc-port" and "port" under "signaling" can move either side to a port of its own.""")
+            The port that will Geyser will listen on for incoming Bedrock connections.
+            Since Minecraft: Bedrock Edition uses UDP, this port must allow UDP traffic.""")
         @Override
         @DefaultNumeric(19132)
         @NumericRange(from = 0, to = 65535)
         int port();
 
         @Comment("""
-            The NetherNet UDP port, which carries every player's NetherNet traffic. 0 uses "port" above.
-            Players connect to it directly, so open it, and forward it when this server is behind a router. Players who
-            join through the signaling service ("nxs" and "hybrid" signaling modes) cannot connect otherwise, unless
-            "assisted-joins" under "advanced.nxs" is on.""")
-        @DefaultNumeric(0)
-        @NumericRange(from = 0, to = 65535)
-        int webrtcPort();
-
-        @Comment("""
                 Some hosting services change your Java port everytime you start the server and require the same port to be used for Bedrock.
-                This option makes the Bedrock port the same as the Java port every time you start the server.
-                The Java server then holds the TCP side of that port, so HTTP signaling does not start unless "port" under
-                "signaling" names a second TCP port. Without one, joins from the server list do not work. Joins over Xbox
-                signaling (join codes, connection IDs and friend list joins) still work, and so do joins through the
-                signaling service when "mode" under "signaling" is "nxs" or "hybrid".""")
+                This option makes the Bedrock port the same as the Java port every time you start the server.""")
         @DefaultBoolean
         @PluginSpecific
         boolean cloneRemotePort();
 
-        @Comment("""
-            Signaling is how Bedrock players set up their NetherNet connection to this server: HTTP signaling (TCP) for
-            direct connections and server list joins, Xbox signaling for join codes, connection IDs and friend list joins,
-            and optionally a signaling service (NXS), see "mode".""")
-        SignalingConfig signaling();
-
         void address(String address);
         void port(int port);
-        void webrtcPort(int port);
 
-        /**
-         * The UDP port the NetherNet endpoint takes every player's traffic on, also called the ICE port.
-         *
-         * @return "webrtc-port", or the Bedrock port when that is 0
-         */
-        @Exclude
-        default int icePort() {
-            return webrtcPort() == 0 ? port() : webrtcPort();
-        }
-
-        /**
-         * The TCP port HTTP signaling listens on.
-         *
-         * @return "port" under "signaling", or the Bedrock port when that is 0
-         */
-        @Exclude
-        default int signalingPort() {
-            return signaling().port() == 0 ? port() : signaling().port();
-        }
-
-        /**
-         * @deprecated NetherNet has no broadcast port: players connect to {@link #port()}
-         */
         @Exclude
         @Override
-        @Deprecated
         default int broadcastPort() {
-            return port();
+            return GeyserImpl.getInstance().config().advanced().bedrock().broadcastPort();
         }
 
         @Exclude
@@ -529,6 +358,16 @@ public interface GeyserConfig {
     @ConfigSerializable
     interface AdvancedBedrockConfig {
         @Comment("""
+                The port to broadcast to Bedrock clients with the MOTD that they should use to connect to the server.
+                A value of 0 will broadcast the port specified above.
+                DO NOT change this unless Geyser runs on a different port than the one that is used to connect.""")
+        @DefaultNumeric(0)
+        @NumericRange(from = 0, to = 65535)
+        int broadcastPort();
+
+        void broadcastPort(int port);
+
+        @Comment("""
                 How much to compress network traffic to the Bedrock client. The higher the number, the more CPU usage used, but
                 the smaller the bandwidth used. Does not have any effect below -1 or above 9. Set to -1 to disable.""")
         @DefaultNumeric(6)
@@ -536,55 +375,21 @@ public interface GeyserConfig {
         int compressionLevel();
 
         @Comment("""
-                Proxies in front of HTTP signaling (TCP) that send a HAPROXY protocol header
-                with each player's address. Listing one turns HAPROXY protocol on, so leave this empty unless you run such a proxy.
-                HTTP signaling reads the header only from these proxies, and still accepts their connections without one.
-                Players behind a listed proxy count toward the per-address connection limit by the address it sends.
-                This does not cover NetherNet's UDP traffic, see "webrtc-proxy-protocol-relays".
-                IP addresses, subnets, host names (looked up at startup) and https:// links to plain text lists are supported.
+                Whether to expect HAPROXY protocol for connecting Bedrock clients.
+                This is useful only when you are running a UDP reverse proxy in front of your Geyser instance.
                 IF YOU DON'T KNOW WHAT THIS IS, DON'T TOUCH IT!""")
+        @DefaultBoolean
+        boolean useHaproxyProtocol();
+
+        @Comment("""
+                A list of allowed HAPROXY protocol speaking proxy IP addresses/subnets. Only effective when "use-haproxy-protocol" is enabled, and
+                should really only be used when you are not able to use a proper firewall (usually true with shared hosting providers etc.).
+                Keeping this list empty means there is no IP address whitelist.
+                IP addresses, subnets, and links to plain text files are supported.""")
         @AsteriskSerializer.Asterisk
         default List<String> haproxyProtocolWhitelistedIps() {
             return Collections.emptyList();
         }
-
-        @Comment("""
-                Reverse proxies in front of HTTP signaling, such as an HTTP load balancer, that send each player's address in the
-                "X-Forwarded-For" header. HTTP signaling reads the header only from these proxies. This is separate from HAPROXY protocol.
-                Players behind a listed proxy count toward the per-address connection limit by the address it sends.
-                With more than one proxy in front of signaling, such as a CDN in front of nginx, list every one of them,
-                or have the last one send only the player's address in "X-Forwarded-For".
-                IP addresses, subnets, host names (looked up at startup) and https:// links to plain text lists are supported.
-                IF YOU DON'T KNOW WHAT THIS IS, DON'T TOUCH IT!""")
-        @AsteriskSerializer.Asterisk
-        default List<String> signalingTrustedProxies() {
-            return Collections.emptyList();
-        }
-
-        @Comment("""
-                UDP relays in front of the NetherNet UDP port that send a PROXY protocol v2 header
-                with each player's address. Leave this empty unless you run such a relay.
-                While set, players can only reach that port through these relays, and answers no longer name this machine's addresses:
-                players need the relays' public addresses announced to them ("advertise-addresses" under "bedrock.signaling"), or they can only connect
-                through a TURN server, which only joins over Xbox signaling (join codes, connection IDs and friend list joins)
-                hand out.
-                NetherNet does not start if none of the listed relays can be read, as when a linked list cannot be downloaded.
-                This is separate from the two lists above, which only cover HTTP signaling.
-                IP addresses, subnets, host names (looked up at startup) and https:// links to plain text lists are supported.
-                IF YOU DON'T KNOW WHAT THIS IS, DON'T TOUCH IT!""")
-        @AsteriskSerializer.Asterisk
-        default List<String> webrtcProxyProtocolRelays() {
-            return Collections.emptyList();
-        }
-
-        @Comment("""
-                Use the player address that a proxy in front of HTTP signaling sends ("haproxy-protocol-whitelisted-ips" or
-                "signaling-trusted-proxies") instead of the one NetherNet's UDP traffic comes from. Enable this when the
-                NetherNet UDP port is forwarded without PROXY protocol, so every player would otherwise show the forwarder's address.
-                A player connected through a TURN server shows the TURN server's address either way.
-                IF YOU DON'T KNOW WHAT THIS IS, DON'T TOUCH IT!""")
-        @DefaultBoolean
-        boolean preferSignalingProxyAddress();
 
         @Comment("""
                Should be enabled if this Geyser instance is behind a WaterdogPE proxy. If enabled, Geyser will
@@ -594,22 +399,20 @@ public interface GeyserConfig {
         boolean useWaterdogpeForwarding();
 
         @Comment("""
+            The internet supports a maximum MTU of 1492 but could cause issues with packet fragmentation.
+            1400 is the default.""")
+        @DefaultNumeric(1400)
+        int mtu();
+
+        @Comment("""
             This option disables the auth step Geyser performs for connecting Bedrock players.
             It can be used to allow connections from ProxyPass and WaterdogPE. In these cases, make sure that users
             cannot directly connect to this Geyser instance. See https://www.spigotmc.org/wiki/firewall-guide/ for
-            assistance, and block the NetherNet UDP port and the HTTP signaling TCP port.
+            assistance - and use UDP instead of TCP.
             Disabling Bedrock authentication for other use-cases is NOT SUPPORTED, as it allows anyone to spoof usernames, and is therefore a security risk.
             All Floodgate functionality (including skin uploading and account linking) will also not work when this option is disabled.""")
         @DefaultBoolean(true)
         boolean validateBedrockLogin();
-
-        @Comment("""
-            Whether to log NetherNet's debug messages, from NetherNet itself and from libwebrtc, its WebRTC library,
-            such as what signaling and STUN discovery do. Useful when players cannot connect over NetherNet.
-            Some servers write debug messages only to their log files, not to the console.
-            libwebrtc's own debug messages start only after a restart, not after a reload.""")
-        @DefaultBoolean
-        boolean nethernetDebug();
     }
 
     @ConfigSerializable
@@ -649,35 +452,6 @@ public interface GeyserConfig {
         @DefaultBoolean(true)
         @PluginSpecific
         boolean disableCompression();
-    }
-
-    @ConfigSerializable
-    interface AdvancedNxsConfig {
-        @Comment("""
-            Lets the signaling service help players connect when they cannot reach this server directly,
-            for example when the server is behind a NAT without port forwarding.""")
-        @DefaultBoolean()
-        boolean assistedJoins();
-
-        @Comment("""
-            Lets the signaling service check from several regions that players can reach this server,
-            and stop offering addresses that fail.""")
-        @DefaultBoolean(true)
-        boolean connectionChecks();
-
-        @Comment("""
-            Where this server is: "country" (a two-letter code), "city", "latitude" and "longitude".
-            Leave empty to let the signaling service estimate or configure it.""")
-        default Map<String, String> location() {
-            return Map.of();
-        }
-
-        @Comment("""
-            Removes this server from the signaling service when Geyser shuts down.
-            Enable this if the "nethernet" folder is lost on every restart (for example, in a container without a volume).
-            Otherwise, every restart registers this server again as a new one.""")
-        @DefaultBoolean()
-        boolean deregisterOnShutdown();
     }
 
     @ConfigSerializable
@@ -723,8 +497,5 @@ public interface GeyserConfig {
 
         @Comment("Advanced networking options for Geyser's Bedrock listener")
         AdvancedBedrockConfig bedrock();
-
-        @Comment("Advanced options for the signaling service. Only used in the \"nxs\" and \"hybrid\" signaling modes.")
-        AdvancedNxsConfig nxs();
     }
 }

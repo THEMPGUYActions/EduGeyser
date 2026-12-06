@@ -25,169 +25,92 @@
 
 package org.geysermc.geyser.network.nethernet;
 
+import io.github.sendablemetatype.netty.channel.nethernet.NetherNetAnswerDecorator;
 import io.github.sendablemetatype.netty.channel.nethernet.NetherNetChannelFactory;
-import io.github.sendablemetatype.netty.channel.nethernet.NetherNetServerChannel;
 import io.github.sendablemetatype.netty.channel.nethernet.NetherNetServerStatus;
-import io.github.sendablemetatype.netty.channel.nethernet.UnreadableRelaysException;
 import io.github.sendablemetatype.netty.channel.nethernet.config.NetherChannelOption;
-import io.github.sendablemetatype.netty.channel.nethernet.engine.IceEndpoint;
-import io.github.sendablemetatype.netty.channel.nethernet.engine.NetherNetEngine;
-import io.github.sendablemetatype.netty.channel.nethernet.engine.webrtc.WebRtcEngine;
 import io.github.sendablemetatype.netty.channel.nethernet.signaling.NetherNetHttpSignaling;
 import io.github.sendablemetatype.netty.channel.nethernet.signaling.NetherNetXboxRpcSignaling;
-import io.github.sendablemetatype.netty.channel.nethernet.signaling.SignalingHealth;
-import io.github.sendablemetatype.netty.channel.nethernet.signaling.SignalingState;
-import io.github.sendablemetatype.netty.channel.nethernet.signaling.http.StatusAnswer;
-import io.github.sendablemetatype.netty.channel.nethernet.signaling.http.StatusRequest;
-import io.github.sendablemetatype.netty.channel.nethernet.signaling.http.TlsContextSelector;
-import io.github.sendablemetatype.netty.util.address.TrustedProxies;
-import io.github.sendablemetatype.netty.util.nethernet.ServerIdentity;
-import io.github.sendablemetatype.webrtc.logging.Logging.Severity;
+import io.github.sendablemetatype.webrtc.PeerConnectionFactory;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.DefaultChannelGroup;
-import io.netty.channel.nio.NioIoHandler;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.handler.ssl.SslContext;
 import io.netty.util.concurrent.GlobalEventExecutor;
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.cloudburstmc.protocol.bedrock.BedrockPong;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.GeyserLogger;
-import org.geysermc.geyser.configuration.GeyserConfig;
-import org.geysermc.geyser.configuration.GeyserPluginConfig;
 import org.geysermc.geyser.network.BedrockPingHandler;
-import org.geysermc.geyser.ping.GeyserPingInfo;
 
-import java.io.IOException;
-import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.GeneralSecurityException;
-import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BooleanSupplier;
-import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
- * Nethernet (WebRTC) server: one NetherNet endpoint that takes joins from up to
- * three sources. Connections pipe directly into Geyser's session handling via
- * the Bedrock protocol pipeline. This is EduGeyser's only Bedrock transport.
+ * Nethernet (WebRTC) server that accepts incoming connections from clients
+ * using a connection ID. Connections pipe directly into Geyser's session
+ * handling via the Bedrock protocol pipeline.
  *
- * Xbox RPC signaling (Type 7, JSON-RPC: the messaging endpoint with PmsgId,
- * used by Bedrock 26.20+ and Education 26.30+), Xbox signaling for short,
- * carries join codes, connection IDs and friend list joins. HTTP signaling,
- * served on TCP at the Bedrock address and the signaling port, carries
- * direct connections and joins from the Education server list. Every
- * player's ICE traffic arrives on one UDP port, the NetherNet UDP port, for
- * joins from either source. Both ports are the Bedrock port unless
- * configured apart. LAN discovery stays off. The signaling mode decides
- * whether HTTP signaling runs ("builtin", "hybrid") and whether this server
- * registers with an NXS signaling service ("nxs", "hybrid"), whose players
- * arrive on the same UDP port; Xbox signaling runs in every mode. A mode is
- * never switched for another: HTTP signaling that cannot run on the Java
- * server's port is an error, not a reason to register with a service.
+ * Maintains one signaling connection to Microsoft, Type 7 (JSON-RPC): the
+ * messaging endpoint with PmsgId, used by Bedrock 26.20+ and Education
+ * 26.30+. (The Type 3 legacy WebSocket for pre-26.x Education died with the
+ * 26.32 auto update.) The HTTP signaling front end for retail direct
+ * connections is separate and served locally.
  *
- * The endpoint admits an offer only when it proves the client's key, attested
- * by Minecraft's issuer or not (Education's self signed tokens prove theirs
- * too), on both sources; the Login is then checked against that key in
- * LoginEncryptionUtils. One server identity signs every answer.
+ * Owns the full lifecycle: PlayFab MCToken acquisition, signaling WebSocket
+ * management, periodic health checks, and automatic reconnection.
  *
- * Behind proxies, HTTP signaling takes the player's address from the
- * proxies the config lists for it, and the ICE port from its PROXY protocol
- * relays; {@link NetherNetProxies} keeps the roles apart.
- *
- * The Xbox source keeps its signaling socket up by itself: it reconnects in
- * place with backoff, so the endpoint, the WebRTC engine, and every
- * established peer connection stay untouched and players never notice a
- * signaling drop; only new joins wait until the socket is back. This class
- * supplies its MCTokens and logs its health.
+ * A dead signaling WebSocket is reconnected in place with a fresh MCToken:
+ * the server channels, WebRTC factories, event loops, and every established
+ * peer connection stay untouched, so players never notice a signaling drop.
+ * Only new joins are held up until the socket is back. The watchdog backs
+ * off exponentially while the signaling service or PlayFab is unreachable.
  */
 public class NetherNetServer {
 
+    private static final long SIGNALING_CHECK_INTERVAL_SECONDS = 10;
+    /**
+     * Max tolerated silence before a socket is considered dead. The signaling
+     * layer sends a WebSocket protocol ping every 15 seconds, whose pong is
+     * inbound traffic, so a healthy socket never comes close to this.
+     */
+    private static final long SIGNALING_SILENCE_THRESHOLD_MILLIS = 45_000;
+    // Three missed route probes at the fork's 30s interval. Only the silent
+    // loss case needs this window; a rejected probe or a service side close
+    // is detected on the next watchdog tick.
+    private static final long SIGNALING_ROUTE_SILENCE_THRESHOLD_MILLIS = 90_000;
+    private static final long RECONNECT_BASE_DELAY_MILLIS = 10_000;
+    private static final long RECONNECT_MAX_DELAY_MILLIS = 120_000;
     private static final String LOG_PREFIX = "[Nethernet] ";
     /** ServerData schema version vanilla 1.26.50 reports. */
     private static final int SERVER_DATA_VERSION = 7;
     /** Vanilla generates the status nonce once per process start. */
     private static final String STATUS_NONCE = NetherNetServerStatus.randomNonce();
-    /**
-     * The name the server identity carries as idp.domain. BDS uses "self" for
-     * self issued server identities. Players pin only the identity's key, not
-     * this name, which the onboarding guide calls untrusted display text, so
-     * changing it would not ask anyone to trust the server again.
-     */
-    private static final String IDENTITY_DOMAIN = "self";
-    /**
-     * How long restartSignaling waits for its fresh token and the connection
-     * made with it. An authentication takes seconds and the Xbox source gives
-     * every attempt 30 seconds, so this mostly bounds services that never
-     * answer.
-     */
-    private static final Duration RESTART_WAIT = Duration.ofSeconds(60);
-    /**
-     * How long start waits for the engine to set up the ICE port after the
-     * bind found it free. The first setup loads the WebRTC natives.
-     */
-    private static final Duration READY_WAIT = Duration.ofSeconds(30);
-    /**
-     * How long shutdown waits for the endpoint to release its peers, its
-     * ports and its engine, so that a start right after it can bind the ports
-     * again.
-     */
-    private static final Duration TERMINATION_WAIT = Duration.ofSeconds(10);
-    /**
-     * How long HTTP signaling gives {@link #serveServerStatus} before it
-     * answers a status request with the last document it served for the
-     * same Host, or an empty 200. Set here rather than left to NetworkM's
-     * default, because {@link #STATUS_PASSTHROUGH_WAIT} is derived from it.
-     */
-    private static final Duration STATUS_TIMEOUT = Duration.ofSeconds(1);
-    /**
-     * How long a status request waits for a fresh answer from the Java
-     * server: the status deadline less a 250 ms margin for the rest of the
-     * call. Geyser's ping event, the MOTD conversion and the document's JSON
-     * take a few milliseconds; the margin absorbs a garbage collection pause
-     * or a slow ping event listener. The margin is best effort, not a
-     * guarantee: NetworkM starts the deadline when it hands the call to its
-     * thread, the wait starts when the call runs, and the delay between the
-     * two comes out of the margin too. It errs large because a missed deadline
-     * costs more than a shorter wait: a Host that HTTP signaling has not
-     * served yet then gets an empty 200 and no MOTD. The passthroughs fire
-     * the platform's ping event in process or read the legacy passthrough's
-     * cached ping, which takes milliseconds unless an event listener does
-     * slow work, so 750 ms leaves them room.
-     */
-    private static final Duration STATUS_PASSTHROUGH_WAIT = STATUS_TIMEOUT.minusMillis(250);
-    /**
-     * How long shutdown waits for NXS to tell the service this server stopped and to release its registration, the
-     * window upstream Geyser keeps for the same stop.
-     */
-    private static final Duration NXS_STOP_WAIT = Duration.ofSeconds(20);
+    /** How stale the served status snapshot may grow before a probe triggers a refresh. */
+    private static final long STATUS_MAX_AGE_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     private final GeyserImpl geyser;
     private final GeyserLogger logger;
-    private final EventLoopGroup playerEventLoopGroup;
+    private final DefaultEventLoopGroup playerEventLoopGroup;
     private final PlayFabTokenManager tokenManager;
     private final String connectionId;
     private final BedrockPingHandler pingResponder;
-    /**
-     * Creates the WebRTC engine each endpoint owns and closes with itself,
-     * passing on libwebrtc's messages from the given severity up.
-     */
-    private final Function<Severity, ? extends NetherNetEngine> engines;
 
     // Tracks live player connections so a real teardown (shutdown or an
     // API-initiated stop with players online) can cleanly disconnect them
@@ -200,37 +123,45 @@ public class NetherNetServer {
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
 
-    private volatile NetherNetServerChannel endpointChannel;
-    private volatile NetherNetAddressing addressing;
-    private volatile NetherNetXboxRpcSignaling xboxSignaling;
-    private volatile NetherNetHttpSignaling httpSignaling;
-    private volatile @Nullable NetherNetNxs nxs;
+    private Channel rpcChannel;
+    private NetherNetXboxRpcSignaling rpcSignaling;
+
+    private Channel httpChannel;
+    private NetherNetHttpSignaling httpSignaling;
     private NetherNetCertificateManager certificateManager;
-    private NetherNetJoinLog joinLog;
 
-    private volatile XboxSignalingTokens signalingTokens;
-    // Only touched by the health listener, which runs on the signaling's
-    // single event loop.
-    private boolean signalingConnectedBefore;
-
-    // Asks the Java ping passthrough off the I/O threads; see serveServerStatus.
-    // Both replaced per start(), so an ask left in flight by a previous start
-    // writes into snapshots that start no longer serves.
-    private ExecutorService passthroughExecutor;
-    private volatile NetherNetPingSnapshots pingSnapshots;
+    private volatile ScheduledExecutorService scheduler;
+    // Status refreshes get their own thread: the build can block unboundedly
+    // on the Java ping passthrough's plugin event chain, and parking the
+    // maintenance scheduler on it would silence the signaling watchdog, the
+    // exact coupling that moving the build off I/O threads must not recreate.
+    // Volatile: probe I/O threads read it to schedule refreshes.
+    private volatile ExecutorService statusRefreshExecutor;
+    private ScheduledFuture<?> signalingCheckTask;
     private volatile boolean running;
+
+    // The served status snapshot; see serveServerStatus. The initial age is
+    // in the past so the first probe (or the startup prime) refreshes.
+    private volatile NetherNetServerStatus cachedStatus;
+    private volatile long statusBuiltNanos = System.nanoTime() - 2 * STATUS_MAX_AGE_NANOS;
+    // Replaced per start() so a refresh left in flight by a previous
+    // generation clears its own gate rather than the new one's, which would
+    // otherwise let two builds run at once and let the older snapshot win.
+    private volatile AtomicBoolean statusRefreshing = new AtomicBoolean();
     private volatile InetSocketAddress statusPingAddress;
-    private volatile Severity nativeLogThreshold = Severity.WARNING;
 
-    public NetherNetServer(GeyserImpl geyser, EventLoopGroup playerEventLoopGroup,
+    // Reconnects can block for tens of seconds (PlayFab auth plus the connect
+    // timeout). They serialize on their own lock so shutdown() and start(),
+    // which use the instance monitor, are never held up behind one. A shutdown
+    // racing a reconnect is safe: closing the signaling makes the in-flight
+    // reconnect fail cleanly.
+    private final Object reconnectLock = new Object();
+    // Watchdog reconnect state, only touched under reconnectLock.
+    private long nextReconnectAttemptAt;
+    private int consecutiveReconnectFailures;
+
+    public NetherNetServer(GeyserImpl geyser, DefaultEventLoopGroup playerEventLoopGroup,
                            String connectionId, String playfabCustomId, String playfabDeviceId) {
-        this(geyser, playerEventLoopGroup, connectionId, playfabCustomId, playfabDeviceId,
-                NetherNetServer::createEngine);
-    }
-
-    NetherNetServer(GeyserImpl geyser, EventLoopGroup playerEventLoopGroup, String connectionId,
-                    String playfabCustomId, String playfabDeviceId, Function<Severity, ? extends NetherNetEngine> engines) {
-        this.engines = engines;
         this.geyser = geyser;
         this.logger = geyser.getLogger();
         this.playerEventLoopGroup = playerEventLoopGroup;
@@ -240,16 +171,8 @@ public class NetherNetServer {
     }
 
     /**
-     * Starts the Nethernet server: binds the endpoint and waits for its ICE
-     * port, serves HTTP signaling, acquires an MCToken via PlayFab, and adds
-     * Xbox signaling, whose socket connects in the background. In the "nxs"
-     * and "hybrid" signaling modes it also opens NXS, which registers with
-     * the signaling service in the background.
-     *
-     * Without a token Xbox signaling keeps retrying in the background, so
-     * this still returns true. A server identity that cannot be loaded, an
-     * endpoint that cannot bind or set up its ICE port, and an endpoint that
-     * closes itself before this returns fail the start.
+     * Starts the Nethernet server. Acquires an MCToken via PlayFab,
+     * opens the signaling WebSocket, and begins accepting WebRTC connections.
      *
      * @return true if the server started successfully
      */
@@ -258,47 +181,35 @@ public class NetherNetServer {
             return true;
         }
 
-        // Before anything logs, so every NetherNet line follows it from the first
-        NetherNetDebugLogging.Settings logging = NetherNetDebugLogging.read(
-                geyser.config().advanced().bedrock().nethernetDebug(), System::getProperty, logger);
-        nativeLogThreshold = NetherNetDebugLogging.apply(logging, logger);
+        String mcToken = tokenManager.authenticate();
+        if (mcToken == null) {
+            logger.error(LOG_PREFIX + "Failed to obtain MCToken from PlayFab");
+            return false;
+        }
 
-        passthroughExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        if (!bind(mcToken)) {
+            shutdown();
+            return false;
+        }
+
+        scheduler = Executors.newSingleThreadScheduledExecutor();
+        statusRefreshExecutor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "Nethernet Status");
             thread.setDaemon(true);
             return thread;
         });
-        // A previous shutdown's shutdownNow can discard a queued ask whose
-        // gate then stays closed, and restartSignaling starts this instance
-        // again, so each start gets snapshots of its own.
-        NetherNetPingSnapshots snapshots = new NetherNetPingSnapshots(
-                host -> pingResponder.passthrough(statusPingAddress(), host), passthroughExecutor,
-                geyser.config().bedrock().signalingPort(), System::nanoTime, STATUS_PASSTHROUGH_WAIT, logger);
-        // Before HTTP signaling listens, so early probes find an answer
-        snapshots.prime();
-        pingSnapshots = snapshots;
-
-        if (!bind()) {
-            shutdown();
-            return false;
-        }
+        // A previous shutdown's shutdownNow can discard a queued refresh
+        // whose finally never ran, and restartSignaling starts this instance
+        // again. A fresh gate both clears that stuck state and keeps any
+        // still running refresh from the old generation pointed at its own.
+        statusRefreshing = new AtomicBoolean();
+        // Prime the status snapshot so early probes get a document instead
+        // of the empty body reserved for the pre refresh window.
+        scheduleStatusRefresh();
+        signalingCheckTask = scheduler.scheduleAtFixedRate(this::checkSignaling,
+                SIGNALING_CHECK_INTERVAL_SECONDS, SIGNALING_CHECK_INTERVAL_SECONDS, TimeUnit.SECONDS);
 
         running = true;
-
-        // Fetched here, after HTTP signaling serves, rather than left to the
-        // Xbox source's first attempt: callers read the pmid as soon as this
-        // returns (join codes register with it). The source
-        // starts only afterwards, since PlayFabTokenManager takes one
-        // authentication at a time; its first attempt reuses this token.
-        String mcToken = tokenManager.authenticate();
-        if (!startXboxSignaling() || !endpointChannel.isOpen()) {
-            // NetworkM closes the endpoint by itself, for example when an
-            // advertised name does not resolve, and logs why
-            logEndpointClosed();
-            shutdown();
-            return false;
-        }
-        warnWhenClosedByItself(endpointChannel, () -> running, logger);
 
         // The connection ID clients type is the connection id followed by the
         // 32 hex pmid of the signaling MCToken. The pmid is bound to the
@@ -307,16 +218,12 @@ public class NetherNetServer {
         // persisted in connection-id.yml, so this value is stable across
         // restarts.
         String pmid = tokenManager.getPmsgId();
-        if (mcToken == null) {
-            logger.warning(LOG_PREFIX + "No MCToken from PlayFab yet: joins over Xbox signaling (join codes,"
-                    + " connection IDs and friend list joins) wait until it gets one, which it keeps trying in the"
-                    + " background");
-        } else if (pmid != null) {
+        if (pmid != null) {
             logger.info(LOG_PREFIX + "Listening on connection ID: "
                     + connectionId + pmid.replace("-", "").toLowerCase());
         } else {
             logger.warning(LOG_PREFIX + "The MCToken has no pmid claim: there is no connection ID to give out"
-                    + " and joins through Xbox signaling will not work (connection id number: " + connectionId + ")");
+                    + " and Nethernet joins will not work (connection id number: " + connectionId + ")");
         }
         return true;
     }
@@ -325,68 +232,62 @@ public class NetherNetServer {
      * Reconnects the signaling WebSocket in place with a fresh MCToken,
      * preserving the same connection ID. Existing WebRTC peer connections and
      * player sessions are unaffected. On failure the server keeps running;
-     * established players keep playing and the Xbox source keeps retrying.
-     * Blocks for at most {@link #RESTART_WAIT}.
+     * established players keep playing and the watchdog retries.
      *
-     * @return true once the signaling socket is up with a token fetched by this call
+     * @return true if the signaling socket reconnected successfully
      */
     public boolean restartSignaling() {
-        NetherNetXboxRpcSignaling xbox;
-        XboxSignalingTokens tokens;
-        synchronized (this) {
+        synchronized (reconnectLock) {
             if (!running) {
                 return start();
             }
-            xbox = this.xboxSignaling;
-            tokens = this.signalingTokens;
-        }
-        if (xbox == null || tokens == null) {
-            return false; // racing a shutdown
-        }
 
-        try {
-            // A manual restart is usually a response to something being
-            // wrong, so it does not trust the cached token. The health
-            // listener logs the outcome.
-            tokens.reconnectWithFreshToken(xbox::reconnect, RESTART_WAIT);
-            return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        } catch (ExecutionException | TimeoutException e) {
-            logger.warning(LOG_PREFIX + "Signaling reconnect failed; will keep retrying in the background");
-            return false;
+            NetherNetXboxRpcSignaling rpc = this.rpcSignaling;
+            if (rpc == null) {
+                return false; // racing a shutdown
+            }
+
+            // A manual restart is usually a response to something being wrong;
+            // don't trust the cached token, get a fresh one.
+            tokenManager.invalidate();
+            boolean ok = reconnectSocket(rpc);
+            if (ok) {
+                logger.info(LOG_PREFIX + "Signaling reconnected (players unaffected)");
+            } else {
+                logger.warning(LOG_PREFIX + "Signaling reconnect failed; will keep retrying in the background");
+            }
+            return ok;
         }
     }
 
     public synchronized void shutdown() {
         running = false;
-        // First, while the endpoint still takes its players: the service learns this server stopped accepting them
-        stopNxs();
-        if (passthroughExecutor != null) {
-            // shutdownNow: an ask can sit blocked on the Java server's ping
-            // event chain and deserves the interrupt
-            passthroughExecutor.shutdownNow();
-            passthroughExecutor = null;
-            // HTTP signaling still serves until closeChannels, and the asks
-            // shutdownNow discarded would hold their requests to the budget
-            pingSnapshots.close();
+        if (signalingCheckTask != null) {
+            signalingCheckTask.cancel(false);
+            signalingCheckTask = null;
+        }
+        if (scheduler != null) {
+            scheduler.shutdown();
+            scheduler = null;
+        }
+        if (statusRefreshExecutor != null) {
+            // shutdownNow: a refresh can sit blocked on the ping event chain
+            // and deserves the interrupt. This can discard a queued refresh
+            // whose finally never runs; start() resets the flag, since
+            // restartSignaling can start this same instance again.
+            statusRefreshExecutor.shutdownNow();
+            statusRefreshExecutor = null;
         }
         closeChannels();
-        if (signalingTokens != null) {
-            // After the Xbox source closed, so no attempt is left to ask
-            signalingTokens.close();
-            signalingTokens = null;
-        }
     }
 
     public boolean isRunning() {
-        return running && endpointChannel != null && endpointChannel.isActive();
+        return running && rpcChannel != null && rpcChannel.isActive();
     }
 
     public boolean isSignalingAlive() {
-        NetherNetXboxRpcSignaling xbox = xboxSignaling;
-        return xbox != null && xbox.health().state() == SignalingState.CONNECTED;
+        NetherNetXboxRpcSignaling rpc = rpcSignaling;
+        return rpc != null && rpc.isChannelAlive();
     }
 
     public String getConnectionId() {
@@ -397,613 +298,233 @@ public class NetherNetServer {
         return tokenManager.getPmsgId();
     }
 
-    /** Where the endpoint takes ICE traffic: the Bedrock address and the NetherNet UDP port; null when not bound. */
-    public @Nullable InetSocketAddress iceAddress() {
-        Channel endpoint = endpointChannel;
-        return endpoint != null ? (InetSocketAddress) endpoint.localAddress() : null;
-    }
+    private boolean bind(String mcToken) {
+        this.rpcSignaling = new NetherNetXboxRpcSignaling(connectionId, mcToken);
+        this.bossGroup = new NioEventLoopGroup(1);
+        this.workerGroup = new NioEventLoopGroup(workerThreads());
 
-    /** Where HTTP signaling listens, TCP; null when it is not bound. */
-    public @Nullable InetSocketAddress httpSignalingAddress() {
-        NetherNetHttpSignaling http = httpSignaling;
-        return http != null ? http.boundAddress() : null;
-    }
+        NetherNetServerInitializer childHandler = new NetherNetServerInitializer(geyser, playerEventLoopGroup, playerChannels);
 
-    /** NXS, in the "nxs" and "hybrid" signaling modes; null in "builtin" and when it could not be set up. */
-    public @Nullable NetherNetNxs nxs() {
-        return nxs;
-    }
-
-    /**
-     * What answers currently announce about this server, from the endpoint's own snapshots.
-     *
-     * @return the announced addresses, or null when the endpoint is not bound
-     */
-    public @Nullable Announced announced() {
-        NetherNetAddressing addressing = this.addressing;
-        if (!(endpointChannel instanceof NetherNetServerChannel endpoint) || !endpoint.isActive() || addressing == null) {
-            return null;
-        }
-        int icePort = ((InetSocketAddress) endpoint.localAddress()).getPort();
-        List<InetSocketAddress> advertised = endpoint.advertisedAddresses().stream()
-                // Port 0 stands for the ICE port
-                .map(address -> address.getPort() == 0 ? new InetSocketAddress(address.getAddress(), icePort) : address)
-                .toList();
-        return new Announced(icePort, advertised, addressing.stunDiscovery(), endpoint.discoveredAddresses());
-    }
-
-    /**
-     * What the shared ICE port holds now: the local addresses it is open on and those it could not be opened on, see
-     * {@link NetherNetServerChannel#iceSockets()}. The engine answers on its own thread.
-     *
-     * @return completes with the sockets; with none when the endpoint is not bound
-     */
-    public CompletionStage<IceEndpoint.Sockets> iceSockets() {
-        return endpointChannel instanceof NetherNetServerChannel endpoint ? endpoint.iceSockets()
-                : CompletableFuture.completedStage(IceEndpoint.Sockets.NONE);
-    }
-
-    /**
-     * What answers announce about this server. Without advertised addresses, answers carry the
-     * addresses ICE gathers on this machine, the address an HTTP join's Host header names, and the
-     * discovered ones.
-     *
-     * @param icePort       the UDP port the endpoint takes ICE traffic on, which candidates name unless an
-     *                      advertised address gives another
-     * @param advertised    the advertised addresses, names resolved once their lookup finished
-     * @param stunDiscovery whether STUN discovery runs
-     * @param discovered    the public addresses STUN discovery currently finds
-     */
-    public record Announced(int icePort, List<InetSocketAddress> advertised, boolean stunDiscovery,
-                            List<InetSocketAddress> discovered) {
-    }
-
-    private boolean bind() {
-        ServerIdentity identity;
+        // Each channel creates its factory pool only after its signaling
+        // endpoint bound successfully (the supplier is invoked from doBind),
+        // and owns and disposes that pool in NetherNetServerChannel#doClose.
+        // A failed bind therefore never creates native engine state; there
+        // is nothing to tear down on that path, and no teardown to race
+        // engine initialization. Each channel invokes the supplier once, so
+        // every signaling endpoint still gets its own pool and closing both
+        // channels never disposes one shared native handle twice.
+        //
+        // One PeerConnectionFactory equals one native network thread carrying
+        // the DTLS and SCTP work of every peer connection assigned to it, so
+        // the pool size caps how many threads the data plane can spread
+        // players across.
         try {
-            identity = NetherNetIdentityFile.load(geyser.getBootstrap().getConfigFolder().resolve("nethernet"),
-                    IDENTITY_DOMAIN, logger);
-        } catch (IOException | GeneralSecurityException e) {
-            // Every client checks the identity on every answer, so there is
-            // nothing to serve without it.
-            logger.error(LOG_PREFIX + "NetherNet will not start: the server identity cannot be loaded ("
-                    + e.getMessage() + "). Only delete the key file if it cannot be recovered: a new key makes every"
-                    + " player who joins over plain HTTP trust this server again");
-            return false;
-        }
-
-        GeyserConfig.AdvancedBedrockConfig advanced = geyser.config().advanced().bedrock();
-        NetherNetProxies proxies;
-        try {
-            proxies = NetherNetProxies.parse(advanced, logger);
-        } catch (IllegalArgumentException e) {
-            // A list refused outright, as one fetched over plain HTTP is
-            logger.error(LOG_PREFIX + "NetherNet will not start: " + e.getMessage());
-            return false;
-        }
-        Sources sources = Sources.of(geyser.config());
-        boolean httpSignaling = sources.http();
-        if (advanced.preferSignalingProxyAddress() && !httpSignaling) {
-            logger.warning(LOG_PREFIX + "\"prefer-signaling-proxy-address\" does nothing, as HTTP signaling is not"
-                    + " running");
-        } else if (advanced.preferSignalingProxyAddress() && !proxies.signalingProxied()) {
-            logger.warning(LOG_PREFIX + "\"prefer-signaling-proxy-address\" does nothing, as neither"
-                    + " \"haproxy-protocol-whitelisted-ips\" nor \"signaling-trusted-proxies\" names a proxy"
-                    + " in front of HTTP signaling");
-        }
-        NetherNetAddressing addressing;
-        try {
-            addressing = NetherNetAddressing.read(geyser.config().bedrock().signaling(), proxies.relayed(),
-                    System::getProperty, logger);
-        } catch (IllegalArgumentException e) {
-            logger.error(LOG_PREFIX + "NetherNet will not start: " + e.getMessage());
-            return false;
-        }
-        this.addressing = addressing;
-        warnIfLoopback();
-        if (sources.portTaken()) {
-            logSignalingPortIsTheJavaServers(sources.nxs());
-        }
-        NetherNetNxs nxs = sources.nxs() ? nxsFor(proxies.relayed(), addressing) : null;
-        this.nxs = nxs;
-
-        this.bossGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
-        this.workerGroup = new MultiThreadIoEventLoopGroup(workerThreads(), NioIoHandler.newFactory());
-        this.joinLog = new NetherNetJoinLog(logger, geyser.config().logPlayerIpAddresses());
-
-        NetherNetServerInitializer childHandler = new NetherNetServerInitializer(geyser, playerEventLoopGroup,
-                playerChannels, joinLog, nxs == null ? null : nxs.gameOutcomes());
-
-        try {
-            // Bound at the Bedrock address and the NetherNet UDP port: with the
-            // shared ICE port every peer gathers its host candidates there, and
-            // answers announce that port whichever port signaling took the
-            // join on. The bind fails at once when the UDP port is
-            // taken; the engine sets it up afterwards on its own threads. The
-            // endpoint owns its engine and closes it with itself. The
-            // advertised addresses and STUN mappings go into the answers of
-            // both sources alike.
-            ServerBootstrap bootstrap = new ServerBootstrap();
-            bootstrap.group(bossGroup, workerGroup)
-                    .channelFactory(NetherNetChannelFactory.server(() -> engines.apply(nativeLogThreshold)))
-                    .option(NetherChannelOption.NETHER_SERVER_IDENTITY, identity)
-                    .option(NetherChannelOption.NETHER_SERVER_SHARED_ICE_PORT, true)
-                    // The relays only: a proxy trusted on HTTP signaling gains
-                    // no trust on the ICE port
-                    .option(NetherChannelOption.NETHER_SERVER_TRUSTED_PROXIES, proxies.relays())
-                    .option(NetherChannelOption.NETHER_SERVER_PREFER_PROXIED_ADDRESS,
-                            advanced.preferSignalingProxyAddress())
-                    .childHandler(childHandler);
-            addressing.applyTo(bootstrap);
-            ChannelFuture bound = bootstrap.bind(iceBindAddress());
-            // Kept before the bind completes: a channel whose bind failed may
-            // have created its engine, and shutdown waits for its termination
-            this.endpointChannel = (NetherNetServerChannel) bound.channel();
-            bound.sync();
-        } catch (UnreadableRelaysException e) {
-            // Starting without the relays would let players past them
-            logger.error(LOG_PREFIX + "NetherNet will not start: " + NetherNetProxies.UNREADABLE_RELAYS);
-            return false;
-        } catch (IllegalStateException e) {
-            // NetworkM refuses a configuration it cannot serve before it
-            // touches a socket, such as STUN discovery behind PROXY protocol
-            // relays, which would announce an address players cannot reach
-            logger.error(LOG_PREFIX + "NetherNet will not start: " + e.getMessage());
-            return false;
-        } catch (Exception e) {
-            // The caller's shutdown releases what was created
-            logger.error(LOG_PREFIX + "Failed to bind UDP " + describe(iceBindAddress()) + ": " + describe(e));
-            return false;
-        }
-        if (!awaitReady(endpointChannel)) {
-            return false;
-        }
-        int relays = proxies.relays().proxyProtocol().ranges().entries().size();
-        logger.info(LOG_PREFIX + "ICE on UDP port " + iceAddress().getPort() + ", shared by every player"
-                + (relays == 0 ? "" : ", reached through the PROXY protocol relays in " + ranges(relays)));
-
-        // HTTP signaling: the only way into this server for direct connections
-        // and Education server list joins. A failure leaves the endpoint
-        // running for Xbox signaling and NXS.
-        if (httpSignaling) {
+            // 26.40 clients require the a=identity assertion on every answer
+            // and disconnect with "You're not invited to play on this server"
+            // without it, over Xbox RPC signaling as much as over HTTP. If
+            // the identity cannot be loaded the RPC channel still binds and
+            // sends undecorated answers: older clients keep working, and the
+            // join code flow has no RakNet fallback to fail fast for.
+            NetherNetAnswerDecorator identityDecorator;
             try {
-                bindHttpSignaling(endpointChannel, proxies.signaling());
+                identityDecorator = loadIdentityDecorator();
             } catch (Exception e) {
-                if (!endpointChannel.isOpen()) {
-                    logEndpointClosed();
-                    return false;
-                }
-                logger.error(LOG_PREFIX + "HTTP signaling unavailable on TCP " + describe(signalingBindAddress()) + " ("
-                        + describe(e) + "): direct and server list joins will not work, only joins over Xbox signaling"
-                        + " (join codes, connection IDs and friend list joins)" + (nxs == null ? "" : " and through NXS")
-                        + (geyser.config().bedrock().signalingPort() == geyser.config().java().port()
-                        ? ". The signaling port is the Java server's port, which a Java server on this machine may hold" : ""));
+                identityDecorator = null;
+                logger.warning(LOG_PREFIX + e.getMessage() + "; 26.40 and newer clients will fail to join");
             }
-        }
-        if (nxs != null) {
-            nxs.start(endpointChannel, addressing.advertised(), proxies.relayed());
-        }
-        return true;
-    }
 
-    /**
-     * NXS for the "nxs" and "hybrid" modes, not started yet. Behind PROXY protocol relays the service can only hand
-     * players the relays, which "advertise-addresses" has to name: nothing in front of this server can rewrite what
-     * the service hands out, as a front can for HTTP signaling's answers. Upstream Geyser refuses the same.
-     *
-     * @return null when NXS cannot run with these settings, which this logs
-     */
-    private @Nullable NetherNetNxs nxsFor(boolean relayed, NetherNetAddressing addressing) {
-        if (relayed && addressing.advertised().isEmpty()) {
-            logger.error(LOG_PREFIX + "NXS does not start: \"webrtc-proxy-protocol-relays\" is set, so"
-                    + " \"advertise-addresses\" under \"bedrock.signaling\" has to name the relays players reach this"
-                    + " server through");
-            return null;
-        }
-        if (geyser.config().advanced().bedrock().useWaterdogpeForwarding()) {
-            logger.warning(LOG_PREFIX + "\"use-waterdogpe-forwarding\" is on, but players who join through the"
-                    + " signaling service (NXS) do not come through WaterdogPE: their logins count as direct ones,"
-                    + " signed with the key the service admitted, and their forwarded address and XUID are ignored");
-        }
-        return new NetherNetNxs(geyser, geyser.getBootstrap().getConfigFolder().resolve("nethernet"), this::nxsPong);
-    }
+            ServerBootstrap rpcBootstrap = new ServerBootstrap();
+            rpcBootstrap.group(bossGroup, workerGroup)
+                    .channelFactory(NetherNetChannelFactory.server(NetherNetServer::createFactoryPool, rpcSignaling))
+                    .option(NetherChannelOption.NETHER_SERVER_ANSWER_DECORATOR, identityDecorator)
+                    .childHandler(childHandler);
+            this.rpcChannel = bindChannel(rpcBootstrap, new InetSocketAddress(0));
 
-    /**
-     * Stops NXS and waits until its registration's directory is free, so that a start right after this, as a reload
-     * does, can register again. The service's drain, and its deregistration when configured, run within that wait.
-     */
-    private void stopNxs() {
-        NetherNetNxs current = nxs;
-        if (current == null) {
-            return;
-        }
-        nxs = null;
-        try {
-            current.stop().toCompletableFuture().get(NXS_STOP_WAIT.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (ExecutionException e) {
-            // A stop that failed is still over
-        } catch (TimeoutException e) {
-            logger.warning(LOG_PREFIX + "NXS has not stopped after " + NXS_STOP_WAIT.toSeconds() + " s, so it may not"
-                    + " start again right away");
-        }
-    }
+            // HTTP signaling: the direct connection front end, on TCP under
+            // the same port RakNet serves on UDP. Purely additive and always
+            // attempted; any failure logs a warning and everything else keeps
+            // running, since updated clients silently fall back to RakNet.
+            try {
+                bindHttpSignaling(childHandler, identityDecorator);
+            } catch (Exception e) {
+                logger.warning(LOG_PREFIX + "HTTP signaling unavailable (" + e.getMessage()
+                        + "); direct connections will use RakNet");
+            }
 
-    /**
-     * The status this server answers queries with, for the listing NXS sends the service. Asked on the service
-     * client's thread, so the Java ping passthrough's answer comes from the snapshots and is never waited for, unlike
-     * an HTTP status request's.
-     */
-    private BedrockPong nxsPong() {
-        GeyserPingInfo passthrough = null;
-        NetherNetPingSnapshots snapshots = pingSnapshots;
-        if (pingResponder.asksPassthrough() && snapshots != null) {
-            passthrough = snapshots.current(null);
-        }
-        return pingResponder.pong(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), passthrough).pong();
-    }
-
-    /**
-     * Waits for the endpoint to take joins. Its bind returned once the ICE
-     * port was found free; the engine then checks the port again and sets up
-     * its endpoint, on its own threads, and an endpoint that cannot closes
-     * itself. That is all this confirms: the port is not held yet. WebRTC
-     * binds the socket on each local address when the first join gathers
-     * there, so a process that takes the port in between costs those joins
-     * their host candidates on that address. NetworkM logs that, and
-     * {@link #iceSockets()} shows it.
-     */
-    private boolean awaitReady(NetherNetServerChannel endpoint) {
-        try {
-            endpoint.ready().toCompletableFuture().get(READY_WAIT.toMillis(), TimeUnit.MILLISECONDS);
             return true;
-        } catch (ExecutionException e) {
-            if (e.getCause() instanceof ClosedChannelException) {
-                logEndpointClosed();
-            } else {
-                logger.error(LOG_PREFIX + "Failed to open the ICE port, UDP " + describe(iceBindAddress()) + ": "
-                        + describe(e.getCause()));
+        } catch (Exception e) {
+            logger.error(LOG_PREFIX + "Failed to bind: " + e.getMessage());
+            this.rpcSignaling = null;
+            // A successfully bound channel disposes its own factory pool on
+            // close; a channel whose bind failed never created one.
+            if (rpcChannel != null) {
+                rpcChannel.close();
+                rpcChannel = null;
             }
-        } catch (TimeoutException e) {
-            logger.error(LOG_PREFIX + "The ICE port, UDP " + describe(iceBindAddress()) + ", did not open within "
-                    + READY_WAIT.toSeconds() + " s");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            logger.error(LOG_PREFIX + "Interrupted while the ICE port opened");
-        }
-        return false;
-    }
-
-    /**
-     * Whether HTTP signaling would listen on the Java server's own port. On a
-     * plugin platform the Java server holds that port's TCP side, as it does
-     * when clone-remote-port makes the Bedrock port the Java port, so the bind
-     * could only fail, or worse, take the port from a Java server that binds
-     * after Geyser. Upstream Geyser checks the same before it starts.
-     */
-    static boolean signalingPortIsTheJavaServers(GeyserConfig config) {
-        int javaPort = config.java().port();
-        return config instanceof GeyserPluginConfig && javaPort > 0 && config.bedrock().signalingPort() == javaPort;
-    }
-
-    /**
-     * The join sources the signaling mode starts next to Xbox signaling, which runs in every mode. Only the mode
-     * starts NXS: unlike upstream Geyser, the "builtin" mode with HTTP signaling on the Java server's port does
-     * not register with a signaling service instead.
-     *
-     * @param http      whether HTTP signaling starts
-     * @param nxs       whether this server registers with the signaling service
-     * @param portTaken whether the mode asks for HTTP signaling, but its port is the Java server's
-     */
-    record Sources(boolean http, boolean nxs, boolean portTaken) {
-        static Sources of(GeyserConfig config) {
-            GeyserConfig.SignalingConfig.Mode mode = config.bedrock().signaling().mode();
-            boolean portTaken = mode.builtin() && signalingPortIsTheJavaServers(config);
-            return new Sources(mode.builtin() && !portTaken, mode.nxs(), portTaken);
-        }
-    }
-
-    /**
-     * Upstream Geyser registers with its default signaling service by itself in this case. EduGeyser does not:
-     * players would join through a service the operator never chose, so the log says how to choose one.
-     *
-     * @param nxs whether NXS runs, as in the "hybrid" mode
-     */
-    private void logSignalingPortIsTheJavaServers(boolean nxs) {
-        GeyserConfig.BedrockConfig bedrock = geyser.config().bedrock();
-        logger.error(LOG_PREFIX + "------------------------------------------------------------------------");
-        logger.error(LOG_PREFIX + "HTTP signaling does not start: its TCP port, " + bedrock.signalingPort()
-                + ", is the Java server's port" + (bedrock.cloneRemotePort() ? ", as \"clone-remote-port\" makes it" : "")
-                + ".");
-        logger.error(LOG_PREFIX + "Joins from the server list will not work: retail players who add this server by"
-                + " address, and Education players who join from the Education server list.");
-        logger.error(LOG_PREFIX + "Joins over Xbox signaling (join codes, connection IDs and friend list joins) still"
-                + " work" + (nxs ? ", and so do joins through the signaling service (NXS)." : "."));
-        logger.error(LOG_PREFIX + "To bring server list joins back, get a second TCP port from your host and set it as"
-                + " \"port\" under \"bedrock.signaling\" in the config, or with -DgeyserSignalingPort.");
-        if (!nxs) {
-            logger.error(LOG_PREFIX + "To let players join through a signaling service instead, set \"mode\" under"
-                    + " \"bedrock.signaling\" to \"nxs\" (or \"hybrid\") and choose the service in \"nxs.endpoint\".");
-        }
-        logger.error(LOG_PREFIX + "------------------------------------------------------------------------");
-    }
-
-    private void logEndpointClosed() {
-        logger.error(LOG_PREFIX + "The NetherNet endpoint closed itself during startup; NetworkM logged why");
-    }
-
-    /**
-     * Warns when the endpoint closes while the server still runs: NetworkM
-     * closes it by itself, as when an advertised name does not resolve, and
-     * logs why, but nothing else tells operators that Bedrock players can no
-     * longer join. Shutdown clears running before it closes the endpoint, so
-     * its own close stays quiet.
-     */
-    static void warnWhenClosedByItself(Channel endpoint, BooleanSupplier running, GeyserLogger logger) {
-        endpoint.closeFuture().addListener(closed -> {
-            if (running.getAsBoolean()) {
-                logger.warning(LOG_PREFIX + "The NetherNet endpoint closed itself, NetworkM logged why: Bedrock players"
-                        + " can no longer join until a restart or reload");
-            }
-        });
-    }
-
-    /**
-     * Adds Xbox signaling to the endpoint. Its socket connects in the
-     * background and recovers from outages by itself, asking for a token on
-     * every attempt.
-     *
-     * @return false when the endpoint closed itself meanwhile
-     */
-    private boolean startXboxSignaling() {
-        XboxSignalingTokens tokens = new XboxSignalingTokens(tokenManager);
-        NetherNetXboxRpcSignaling xbox = new NetherNetXboxRpcSignaling(connectionId, tokens);
-        xbox.addHealthListener(this::logSignalingHealth);
-        try {
-            endpointChannel.addSource(xbox);
-        } catch (IllegalStateException e) {
-            xbox.close();
-            tokens.close();
+            if (bossGroup != null) { bossGroup.shutdownGracefully(); bossGroup = null; }
+            if (workerGroup != null) { workerGroup.shutdownGracefully(); workerGroup = null; }
             return false;
         }
-        this.signalingTokens = tokens;
-        this.xboxSignaling = xbox;
-        return true;
     }
 
     /**
-     * Warns when the Bedrock address is a loopback address, where no join
-     * can work. From the source, not measured: libwebrtc leaves loopback
-     * networks out by default (kDefaultNetworkIgnoreMask in
-     * rtc_base/network.h, applied in p2p/client/basic_port_allocator.cc),
-     * and the shared ICE port's allocator offers only the networks at its
-     * bound address, so peers gather no candidate at all, no host one and no
-     * STUN or TURN one either, as those start from a network too. NetworkM
-     * announces advertised addresses and the address in a Host header as
-     * translations of a gathered host candidate, and never a loopback Host,
-     * so answers name no address a client could check.
+     * Binds a bootstrap and returns the bound channel, closing the netty
+     * channel object when the bind fails: netty does not close a channel
+     * whose registration succeeded but whose bind did not, which would
+     * otherwise leak it (idle but registered) on the event loop.
      */
-    private void warnIfLoopback() {
-        InetAddress address = iceBindAddress().getAddress();
-        if (address != null && address.isLoopbackAddress()) {
-            logger.warning(LOG_PREFIX + "The Bedrock \"address\" " + geyser.config().bedrock().address()
-                    + " is a loopback address. WebRTC gathers no connection candidates there, so NetherNet answers"
-                    + " give players no address to connect to, even with \"advertise-addresses\", and every join"
-                    + " times out, including joins from this machine. Set \"address\" in the \"bedrock\" section to"
-                    + " 0.0.0.0, or to an address of this machine that players can reach.");
-        }
-    }
-
-    private InetSocketAddress iceBindAddress() {
-        return new InetSocketAddress(geyser.config().bedrock().address(), geyser.config().bedrock().icePort());
-    }
-
-    private InetSocketAddress signalingBindAddress() {
-        return new InetSocketAddress(geyser.config().bedrock().address(), geyser.config().bedrock().signalingPort());
-    }
-
-    private static String describe(InetSocketAddress address) {
-        return address.getHostString() + ":" + address.getPort();
-    }
-
-    /**
-     * Binds the HTTP signaling front end on the Bedrock address and the
-     * signaling port, TCP, and adds it to the endpoint. Retail clients joining
-     * by address and Education clients joining from the server list signal
-     * here; Education tries HTTPS first and plain HTTP after a refused TLS
-     * connection, and would fall back to RakNet only after both, which
-     * EduGeyser does not serve.
-     *
-     * Plain HTTP stays on next to HTTPS, so a join works whatever happens
-     * with TLS: a TLS problem, a client that rejects the certificate and tries
-     * again over plain HTTP, or a client that goes straight to plain HTTP.
-     *
-     * @param proxies the proxies in front of HTTP signaling, never the ICE
-     *                port's relays
-     */
-    private void bindHttpSignaling(NetherNetServerChannel endpoint, TrustedProxies proxies) throws ConnectException {
-        Tls tls = chooseTls();
-        NetherNetHttpSignaling http = NetherNetHttpSignaling.builder(workerGroup)
-                .tls(tls.selector())
-                .tlsHandshakeFailures(joinLog::tlsHandshakeFailed)
-                .statusProvider(this::serveServerStatus)
-                .statusTimeout(STATUS_TIMEOUT)
-                .trustedProxies(proxies)
-                .build();
+    private static Channel bindChannel(ServerBootstrap bootstrap, InetSocketAddress address) throws Exception {
+        ChannelFuture future = bootstrap.bind(address);
         try {
-            listen(endpoint, http, signalingBindAddress());
-        } catch (ConnectException | RuntimeException e) {
+            future.sync();
+        } catch (Exception e) {
+            future.channel().close();
+            throw e;
+        }
+        return future.channel();
+    }
+
+    /**
+     * Binds the HTTP signaling front end on the Bedrock port, TCP. Updated
+     * clients (26.30+) probe this before falling back to RakNet, so even a
+     * fast negative answer speeds their joins up; a completed exchange joins
+     * them over NetherNet without RakNet at all.
+     */
+    private void bindHttpSignaling(NetherNetServerInitializer childHandler,
+                                   NetherNetAnswerDecorator identityDecorator) throws Exception {
+        // Clients have always refused HTTP signaled answers without the
+        // server identity assertion, so without it every HTTP join would
+        // fail only after full native negotiation. No identity means no
+        // listener: connection refused is the fastest possible RakNet
+        // fallback.
+        if (identityDecorator == null) {
+            throw new IllegalStateException("server identity unavailable");
+        }
+
+        // Manual certificate files win and are the ACME opt out (never
+        // silent ACME enrollment against the operator's intent); only when
+        // no files exist at bind does automatic management run. The manual
+        // source re-reads the files whenever they change, so certificates
+        // can be swapped live, and both sources withdraw TLS rather than
+        // serve anything a stock client would reject.
+        Path nethernetDir = geyser.getBootstrap().getConfigFolder().resolve("nethernet");
+        Path manualCert = nethernetDir.resolve("cert.pem");
+        Path manualKey = nethernetDir.resolve("key.pem");
+        Supplier<SslContext> tlsSupplier;
+        String tlsMode;
+        if (Files.exists(manualCert) && Files.exists(manualKey)) {
+            NetherNetManualTlsSource manualSource = new NetherNetManualTlsSource(manualCert, manualKey, logger);
+            tlsSupplier = manualSource;
+            String problem = manualSource.currentProblem();
+            tlsMode = problem == null
+                    ? "TLS, manual certificate, reloaded on change"
+                    : "plaintext; manual certificate withheld: " + problem;
+        } else {
+            this.certificateManager = new NetherNetCertificateManager(
+                    geyser.getBootstrap().getConfigFolder().resolve("nethernet"), logger);
+            tlsSupplier = certificateManager::currentContext;
+            tlsMode = "automatic certificate management";
+        }
+        this.httpSignaling = new NetherNetHttpSignaling(tlsSupplier, workerGroup);
+        // The default validator refuses Education clients and some Bedrock builds, and a refused
+        // offer ends the join with no RakNet fallback. RakNet does not validate clients either.
+        this.httpSignaling.setOfferValidator(null);
+        this.httpSignaling.setStatusSupplier(this::serveServerStatus);
+        try {
+            ServerBootstrap httpBootstrap = new ServerBootstrap();
+            httpBootstrap.group(bossGroup, workerGroup)
+                    .channelFactory(NetherNetChannelFactory.server(NetherNetServer::createFactoryPool, httpSignaling))
+                    .option(NetherChannelOption.NETHER_SERVER_ANSWER_DECORATOR, identityDecorator)
+                    .childHandler(childHandler);
+            InetSocketAddress bindAddress = new InetSocketAddress(
+                    geyser.config().bedrock().address(), geyser.config().bedrock().port());
+            this.httpChannel = bindChannel(httpBootstrap, bindAddress);
+            logger.info(LOG_PREFIX + "HTTP signaling on TCP port " + bindAddress.getPort() + " (" + tlsMode + ")");
+            if (certificateManager != null) {
+                certificateManager.start();
+            }
+        } catch (Exception e) {
+            // The factory pool is created only after a successful bind, so a
+            // failed bind leaves no native state behind.
+            this.httpSignaling = null;
             if (certificateManager != null) {
                 certificateManager.close();
                 certificateManager = null;
             }
             throw e;
         }
-        this.httpSignaling = http;
-        logger.info(LOG_PREFIX + "HTTP signaling on TCP port " + http.boundAddress().getPort() + " (" + tls.mode()
-                + describeProxies(proxies) + ")");
-        if (certificateManager != null) {
-            certificateManager.start(http.boundAddress().getPort());
-        }
-    }
-
-    /** Where HTTP signaling takes its certificates from, and how the startup line describes that. */
-    private record Tls(TlsContextSelector selector, String mode) {
     }
 
     /**
-     * Picks the certificate source, first match wins: the files the config
-     * sets, then cert.pem and key.pem in the nethernet folder, then automatic
-     * management. Supplied material is the opt out from automatic management
-     * (never silent Let's Encrypt enrollment against the operator's intent),
-     * even when it cannot be read: TLS is then withdrawn and plain HTTP keeps
-     * joins working until the files are fixed, which the source notices on
-     * its own. Every source picks per connection and withdraws TLS rather
-     * than serve anything a stock client would reject, such as an IP
-     * certificate to a client that dialed a domain; plain HTTP is always on.
-     * Nothing is written into the config.
+     * Serves the status snapshot answered on the HTTP capability check and
+     * keeps it fresh. The supplier runs per probe on connection I/O threads
+     * shared with player traffic, and building the document can block (the
+     * Java ping passthrough and the ping event's listener chain), so probes
+     * never build inline: a probe finding the snapshot stale schedules one
+     * refresh on the dedicated status thread and serves the previous
+     * snapshot meanwhile. Vanilla behaves the same way, serving one cached record to
+     * every requester. Only probes racing the initial refresh kicked at
+     * startup see no document (an empty 200, the historical answer).
      */
-    private Tls chooseTls() {
-        Path configFolder = geyser.getBootstrap().getConfigFolder();
-        Path nethernetDir = configFolder.resolve("nethernet");
-        GeyserConfig.SignalingConfig.BuiltinConfig.HttpsConfig https =
-                geyser.config().bedrock().signaling().builtin().https();
-        NetherNetTlsFiles files = null;
-        if (!https.certificate().isBlank()) {
-            try {
-                files = NetherNetTlsFiles.configured(https, configFolder);
-            } catch (IllegalArgumentException e) {
-                logger.error(LOG_PREFIX + "The certificate set in bedrock.signaling.builtin.https cannot be used: "
-                        + e.getMessage() + ". HTTP signaling serves plain HTTP only until it is fixed and Geyser restarts");
-                return new Tls(serverName -> null, "plaintext; the configured certificate has an invalid path");
-            }
-        } else {
-            if (!https.privateKey().isBlank() || !https.password().isBlank()) {
-                logger.warning(LOG_PREFIX + "\"private-key\" and \"password\" in bedrock.signaling.builtin.https do"
-                        + " nothing while \"certificate\" is empty");
-            }
-            NetherNetTlsFiles folder = NetherNetTlsFiles.nethernetFolder(nethernetDir);
-            if (folder.files().stream().allMatch(Files::exists)) {
-                files = folder;
-            }
+    private NetherNetServerStatus serveServerStatus() {
+        if (System.nanoTime() - statusBuiltNanos >= STATUS_MAX_AGE_NANOS) {
+            scheduleStatusRefresh();
         }
-        if (files == null) {
-            this.certificateManager = new NetherNetCertificateManager(nethernetDir, logger);
-            return new Tls(certificateManager, "automatic certificate management");
+        return cachedStatus;
+    }
+
+    private void scheduleStatusRefresh() {
+        ExecutorService executor = this.statusRefreshExecutor;
+        // Capture the gate so this refresh always clears the one it claimed,
+        // even if start() installs a fresh gate while it is still running.
+        AtomicBoolean gate = this.statusRefreshing;
+        if (executor == null || !gate.compareAndSet(false, true)) {
+            return;
         }
-        NetherNetManualTlsSource source = new NetherNetManualTlsSource(files, logger);
-        String problem = source.currentProblem();
-        return new Tls(source, problem == null
-                ? "TLS, certificate from " + files.origin().description() + ", reloaded on change"
-                : "plaintext; certificate from " + files.origin().description() + " withheld: " + problem);
-    }
-
-    /** Which proxies HTTP signaling trusts, for its startup line; counts only, never addresses. */
-    private static String describeProxies(TrustedProxies proxies) {
-        int proxyProtocol = proxies.proxyProtocol().ranges().entries().size();
-        int forwardedFor = proxies.forwardedFor().ranges().entries().size();
-        return (proxyProtocol == 0 ? "" : "; PROXY protocol from " + ranges(proxyProtocol))
-                + (forwardedFor == 0 ? "" : "; X-Forwarded-For from " + ranges(forwardedFor));
-    }
-
-    private static String ranges(int count) {
-        return count + (count == 1 ? " range" : " ranges");
-    }
-
-    /**
-     * Binds HTTP signaling and adds it to the endpoint. Any failure leaves
-     * it closed, its TCP listener included: NetworkM closes the endpoint by
-     * itself when the engine cannot open the ICE port, and a listener left
-     * bound for that endpoint would keep the TCP port from the next start.
-     *
-     * @throws IllegalStateException if the endpoint closed meanwhile
-     */
-    static void listen(NetherNetServerChannel endpoint, NetherNetHttpSignaling http, InetSocketAddress address)
-            throws ConnectException {
-        // A failed bind closes the signaling and leaves no state behind
-        http.bind(address);
+        boolean submitted = false;
         try {
-            endpoint.addSource(http);
-        } catch (RuntimeException e) {
-            http.close();
-            throw e;
-        }
-    }
-
-    /** Logs the Xbox source's state changes; runs on its event loop. */
-    private void logSignalingHealth(SignalingHealth health) {
-        switch (health.state()) {
-            case CONNECTED -> {
-                logger.info(LOG_PREFIX + (signalingConnectedBefore
-                        ? "Signaling reconnected (players unaffected)" : "Signaling connected"));
-                signalingConnectedBefore = true;
-            }
-            case STARTING, RECONNECTING -> {
-                Throwable failure = health.lastFailure();
-                if (failure == null) {
-                    return; // a manual reconnect; its outcome is logged when it lands
+            executor.execute(() -> {
+                try {
+                    cachedStatus = buildServerStatus();
+                } catch (Exception e) {
+                    logger.debug(LOG_PREFIX + "Server status refresh failed: " + e.getMessage());
+                } finally {
+                    // Advance the age on failure too: the throttle must bound
+                    // the retry rate, or probes against a throwing ping
+                    // passthrough drive the event chain as fast as it runs
+                    // instead of once a second.
+                    statusBuiltNanos = System.nanoTime();
+                    gate.set(false);
                 }
-                String retry = health.retryIn() == null ? ""
-                        : ", next attempt in " + Math.max(1, health.retryIn().toSeconds()) + "s";
-                if (health.failedAttempts() == 0) {
-                    logger.info(LOG_PREFIX + "Signaling lost (" + describe(failure) + "), reconnecting in place" + retry);
-                } else {
-                    logger.warning(LOG_PREFIX + "Signaling connection attempt " + health.failedAttempts()
-                            + " failed (" + describe(failure) + ")" + retry);
-                }
-            }
-            case NEW, CLOSED -> {
+            });
+            submitted = true;
+        } catch (RejectedExecutionException e) {
+            // Shutdown raced the probe; the stale snapshot serves fine.
+        } finally {
+            if (!submitted) {
+                gate.set(false);
             }
         }
     }
 
-    private static String describe(Throwable failure) {
-        return failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName();
-    }
-
     /**
-     * Answers an HTTP status request. HTTP signaling calls this off its I/O
-     * threads, at most 64 at a time, each with {@link #STATUS_TIMEOUT}. Only
-     * the Java ping passthrough can block for long, so its answer comes from
-     * {@link NetherNetPingSnapshots}, one per virtual host when the
-     * passthrough answers by host. A request whose snapshot is stale waits
-     * for the refresh for at most {@link #STATUS_PASSTHROUGH_WAIT}, and gets
-     * the older answer when the refresh is late. The rest is built per
-     * request: Geyser's ping event sees the requester, through trusted
-     * proxies as configured, and changes only that requester's answer (see
-     * {@link #statusAnswer}), and a player count without passthrough is
-     * current.
-     */
-    private StatusAnswer serveServerStatus(StatusRequest request) {
-        GeyserPingInfo passthrough = null;
-        if (pingResponder.asksPassthrough()) {
-            passthrough = pingSnapshots.latest(pingResponder.passthroughUsesVirtualHost() ? request.host() : null);
-        }
-        return statusAnswer(pingResponder.pong(request.source().address(), passthrough));
-    }
-
-    /**
-     * NetworkM repeats a shared document to whoever names the same Host
-     * when a later status call fails, is late or finds no room. A document
-     * the ping event changed may have been chosen for this requester, so it
-     * goes to this requester alone.
-     */
-    static StatusAnswer statusAnswer(BedrockPingHandler.PingAnswer answer) {
-        NetherNetServerStatus status = serverStatus(answer.pong());
-        return answer.eventChanged() ? StatusAnswer.serveToRequester(status) : StatusAnswer.serve(status);
-    }
-
-    /**
-     * The status document, matching vanilla's fourteen member ServerData
-     * document, from the status {@link BedrockPingHandler} built: MOTD
-     * passthrough, the ping event, and the fallbacks included.
+     * Builds the status document: the NetherNet equivalent of the RakNet
+     * unconnected pong, matching vanilla's fourteen member ServerData
+     * document. Built by the same {@link BedrockPingHandler} the RakNet
+     * listener answers pings with, MOTD passthrough, the ping event, and the
+     * fallbacks included, so the two transports always describe the server
+     * identically.
      *
-     * Both auth bits are true because we accept Microsoft attested and self
-     * signed identities alike: the endpoint requires a proven client key, not
-     * an attested token.
+     * Both auth bits are true because we accept Microsoft authenticated and
+     * self signed identities alike: client assertions are stripped rather
+     * than validated, RakNet parity being the security bar.
+     *
+     * Runs only on the dedicated status thread, never on I/O threads and
+     * never on the maintenance scheduler, whose watchdog must not sit
+     * behind a blocking ping passthrough.
      */
-    private static NetherNetServerStatus serverStatus(BedrockPong pong) {
+    private NetherNetServerStatus buildServerStatus() {
+        BedrockPong pong = this.pingResponder.onQuery(0L, statusPingAddress(), null);
         return NetherNetServerStatus.builder()
                 .dataVersion(SERVER_DATA_VERSION)
                 .name(pong.motd())
@@ -1022,8 +543,8 @@ public class NetherNetServer {
                 .build();
     }
 
-    /** The pong carries the game type as a display string; ServerData and NXS want the numeric GameType. */
-    static int gameTypeId(String gameType) {
+    /** The pong carries the game type as a display string; ServerData wants the numeric GameType. */
+    private static int gameTypeId(String gameType) {
         if ("Creative".equalsIgnoreCase(gameType)) {
             return NetherNetServerStatus.GAME_TYPE_CREATIVE;
         }
@@ -1034,19 +555,18 @@ public class NetherNetServer {
     }
 
     /**
-     * The address handed to the Java ping passthrough, resolved once and
-     * cached on success: a configured hostname would do a blocking DNS lookup
-     * per ask, and an unresolved address would hand listeners an object
-     * whose getAddress() is null. Falls back to loopback when resolution
-     * fails. Runs on the passthrough's thread.
+     * The address handed to the ping passthrough and the ping event,
+     * resolved once and cached on success: a configured hostname would do a
+     * blocking DNS lookup per build, and an unresolved address would hand
+     * listeners an object whose getAddress() is null. Falls back to
+     * loopback when resolution fails. Runs on the dedicated status thread.
      */
     private InetSocketAddress statusPingAddress() {
         InetSocketAddress address = this.statusPingAddress;
         if (address != null) {
             return address;
         }
-        // Status requests come over HTTP signaling
-        int port = geyser.config().bedrock().signalingPort();
+        int port = geyser.config().bedrock().port();
         try {
             InetSocketAddress resolved = new InetSocketAddress(geyser.config().bedrock().address(), port);
             if (resolved.getAddress() != null) {
@@ -1062,6 +582,25 @@ public class NetherNetServer {
     }
 
     /**
+     * Loads (or on first use creates) the server identity that signs the
+     * a=identity assertion on every answer. HTTP signaled clients have
+     * always refused answers without it, and since 26.40 clients require
+     * it over Xbox RPC signaling too, it decorates both paths. A failure
+     * here aborts only the HTTP listener (connection refused is the
+     * fastest RakNet fallback); the RPC channel binds regardless so older
+     * clients can still join.
+     */
+    private NetherNetAnswerDecorator loadIdentityDecorator() throws Exception {
+        try {
+            NetherNetServerIdentity identity = NetherNetServerIdentity.loadOrCreate(
+                    geyser.getBootstrap().getConfigFolder().resolve("nethernet"));
+            return identity::decorate;
+        } catch (Exception e) {
+            throw new IllegalStateException("server identity unavailable: " + e.getMessage(), e);
+        }
+    }
+
+    /**
      * Sizes the netty worker group that runs every Nethernet player's Bedrock
      * pipeline. Scales with the host but stays bounded; the previous fixed
      * value of 2 was a bottleneck at high player counts.
@@ -1071,31 +610,17 @@ public class NetherNetServer {
     }
 
     /**
-     * Creates the WebRTC engine for one start. One factory equals one native
-     * network thread carrying the DTLS and SCTP work of every peer connection
-     * assigned to it, so the pool size caps how many threads the data plane
-     * can spread players across. Each factory spawns three native threads
-     * once used, so the pool stays small on small hosts and caps at four.
+     * Creates the WebRTC factory pool for one signaling endpoint. Each factory
+     * spawns three native threads even when idle, so the pool stays small on
+     * small hosts and caps at four.
      */
-    private static NetherNetEngine createEngine(Severity nativeLogThreshold) {
-        int factories = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
-        return WebRtcEngine.builder().factories(factories).nativeLogThreshold(nativeLogThreshold).build();
-    }
-
-    /**
-     * Waits for the closed endpoint to release its peers, the ports of both
-     * sources, the ICE port and its engine, so that a start right after this,
-     * as a restart or a reload does, can bind the ports again.
-     */
-    private void awaitTermination(NetherNetServerChannel endpoint) {
-        try {
-            endpoint.termination().toCompletableFuture().get(TERMINATION_WAIT.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (ExecutionException | TimeoutException e) {
-            logger.warning(LOG_PREFIX + "The NetherNet endpoint did not release its ports within "
-                    + TERMINATION_WAIT.toSeconds() + " s; a start right after this may find them taken");
+    private static List<PeerConnectionFactory> createFactoryPool() {
+        int size = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+        List<PeerConnectionFactory> pool = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            pool.add(new PeerConnectionFactory());
         }
+        return pool;
     }
 
     private void closeChannels() {
@@ -1110,17 +635,19 @@ public class NetherNetServer {
             playerChannels.close().awaitUninterruptibly(3, TimeUnit.SECONDS);
         }
 
-        // Closes both sources too
-        if (endpointChannel != null) {
-            endpointChannel.close().syncUninterruptibly();
-            awaitTermination(endpointChannel);
-            endpointChannel = null;
+        if (rpcChannel != null) {
+            rpcChannel.close().syncUninterruptibly();
+            rpcChannel = null;
+        }
+        if (httpChannel != null) {
+            httpChannel.close().syncUninterruptibly();
+            httpChannel = null;
         }
         if (certificateManager != null) {
             certificateManager.close();
             certificateManager = null;
         }
-        xboxSignaling = null;
+        rpcSignaling = null;
         httpSignaling = null;
         if (bossGroup != null) {
             bossGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
@@ -1129,6 +656,70 @@ public class NetherNetServer {
         if (workerGroup != null) {
             workerGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
             workerGroup = null;
+        }
+    }
+
+    /**
+     * Watchdog: checks the signaling socket for liveness (including silent
+     * half-open TCP, via the silence threshold) and reconnects it in place
+     * when dead. Runs on the scheduler thread.
+     */
+    private void checkSignaling() {
+        synchronized (reconnectLock) {
+            if (!running) return;
+            NetherNetXboxRpcSignaling rpc = this.rpcSignaling;
+            if (rpc == null) return;
+
+            boolean socketAlive = rpc.isChannelAlive(SIGNALING_SILENCE_THRESHOLD_MILLIS);
+            if (socketAlive && rpc.isRouteAlive(SIGNALING_ROUTE_SILENCE_THRESHOLD_MILLIS)) {
+                consecutiveReconnectFailures = 0;
+                return;
+            }
+
+            long now = System.currentTimeMillis();
+            if (now < nextReconnectAttemptAt) {
+                return;
+            }
+
+            logger.info(LOG_PREFIX + "Signaling dead (" + (socketAlive ? "route" : "socket") + "), reconnecting in place...");
+
+            if (reconnectSocket(rpc)) {
+                consecutiveReconnectFailures = 0;
+                // Small grace period so a socket that dies again immediately after
+                // connecting doesn't get hammered in a tight loop.
+                nextReconnectAttemptAt = now + RECONNECT_BASE_DELAY_MILLIS;
+            } else {
+                consecutiveReconnectFailures++;
+                // The cached token may be the reason the service refused us.
+                tokenManager.invalidate();
+                long delay = Math.min(RECONNECT_MAX_DELAY_MILLIS,
+                        RECONNECT_BASE_DELAY_MILLIS << Math.min(consecutiveReconnectFailures, 4));
+                nextReconnectAttemptAt = now + delay;
+                logger.warning(LOG_PREFIX + "Signaling reconnect failed (attempt " + consecutiveReconnectFailures
+                        + "), next attempt in " + (delay / 1000) + "s");
+            }
+        }
+    }
+
+    /**
+     * Reconnects the signaling socket in place with a possibly cached MCToken.
+     * Established peer connections are never touched.
+     *
+     * @return true if the socket reconnected successfully
+     */
+    private boolean reconnectSocket(NetherNetXboxRpcSignaling rpc) {
+        String mcToken = tokenManager.authenticate();
+        if (mcToken == null) {
+            logger.warning(LOG_PREFIX + "Signaling reconnect failed: could not get MCToken");
+            return false;
+        }
+        try {
+            rpc.reconnect(mcToken);
+            logger.info(LOG_PREFIX + "Signaling reconnected");
+            return true;
+        } catch (Exception e) {
+            logger.warning(LOG_PREFIX + "Signaling reconnect failed: " + e.getMessage());
+            return false;
         }
     }
 }

@@ -26,7 +26,9 @@
 package org.geysermc.geyser.network;
 
 import io.netty.channel.Channel;
-import io.netty.channel.EventLoopGroup;
+import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.util.concurrent.DefaultThreadFactory;
+import lombok.Getter;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.cloudburstmc.protocol.bedrock.BedrockPeer;
 import org.cloudburstmc.protocol.bedrock.BedrockServerSession;
@@ -34,21 +36,27 @@ import org.cloudburstmc.protocol.bedrock.netty.initializer.BedrockServerInitiali
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.network.bedrock.GeyserBedrockPeer;
 import org.geysermc.geyser.network.bedrock.InvalidPacketHandler;
-import org.geysermc.geyser.network.bedrock.LoginPacketHandler;
+import org.geysermc.geyser.network.bedrock.UpstreamPacketHandler;
 import org.geysermc.geyser.session.GeyserSession;
 
 /**
- * Turns each new Bedrock session into a {@link GeyserSession}. Subclasses set up the transport
- * specific part of the pipeline.
+ * Shared by every Bedrock transport: turns each new Bedrock session into a {@link GeyserSession}.
+ * Subclasses only set up the transport specific part of the pipeline.
  */
 public abstract class GeyserServerInitializer extends BedrockServerInitializer {
     protected final GeyserImpl geyser;
-    private final EventLoopGroup eventLoopGroup;
+    // There is a constructor that doesn't require inputting threads, but older Netty versions don't have it
+    @Getter
+    private final DefaultEventLoopGroup eventLoopGroup;
+
+    protected GeyserServerInitializer(GeyserImpl geyser, String playerThreadName) {
+        this(geyser, new DefaultEventLoopGroup(0, new DefaultThreadFactory(playerThreadName)));
+    }
 
     /**
-     * @param eventLoopGroup the player threads every session ticks on
+     * For a transport whose sessions run on the player threads of another.
      */
-    protected GeyserServerInitializer(GeyserImpl geyser, EventLoopGroup eventLoopGroup) {
+    protected GeyserServerInitializer(GeyserImpl geyser, DefaultEventLoopGroup eventLoopGroup) {
         this.geyser = geyser;
         this.eventLoopGroup = eventLoopGroup;
     }
@@ -60,26 +68,19 @@ public abstract class GeyserServerInitializer extends BedrockServerInitializer {
             GeyserSession session = new GeyserSession(this.geyser, bedrockServerSession, this.eventLoopGroup.next());
 
             if (!bedrockServerSession.isSubClient()) {
-                InvalidPacketHandler handler = bedrockServerSession.getPeer().getChannel().pipeline().get(InvalidPacketHandler.class);
-                if (handler != null) {
-                    handler.setSession(session);
-                }
+                Channel channel = bedrockServerSession.getPeer().getChannel();
+                // Added after BedrockPeer, not BedrockPacketCodec to ensure exceptions thrown while dispatching
+                // to the packet handler also get here if no other handler exists
+                // FIXME not ideal for e.g. UpstreamPacketHandler having a couple of its own packet handlers
+                channel.pipeline().addAfter(BedrockPeer.NAME, InvalidPacketHandler.NAME, new InvalidPacketHandler(session));
             }
 
-            bedrockServerSession.setPacketHandler(new LoginPacketHandler(this.geyser, session));
+            bedrockServerSession.setPacketHandler(new UpstreamPacketHandler(this.geyser, session));
         } catch (Throwable e) {
             // Error must be caught or it will be swallowed
             this.geyser.getLogger().error("Error occurred while initializing player!", e);
             bedrockServerSession.disconnect(e.getMessage());
         }
-    }
-
-    @Override
-    protected void postInitChannel(Channel channel) throws Exception {
-        // Added after BedrockPeer, not BedrockPacketCodec to ensure exceptions thrown while dispatching
-        // to the packet handler also get here if no other handler exists
-        // FIXME not ideal for e.g. UpstreamPacketHandler having a couple of its own packet handlers
-        channel.pipeline().addAfter(BedrockPeer.NAME, InvalidPacketHandler.NAME, new InvalidPacketHandler());
     }
 
     @Override

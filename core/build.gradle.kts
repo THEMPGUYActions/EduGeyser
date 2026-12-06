@@ -2,10 +2,6 @@ import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.revwalk.RevWalk
 import net.kyori.indra.git.RepositoryValueSource
 
-import java.net.URI
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -21,9 +17,7 @@ plugins {
 
 dependencies {
     constraints {
-        // The Protocol library brings it (see the version catalog); keep it on the NetworkM release
-        // the NetherNet transport and transport-common come from
-        implementation(libs.netty.transport.raknet)
+        implementation(libs.raknet) // Ensure protocol does not override the RakNet version
     }
 
     api(projects.common)
@@ -57,17 +51,15 @@ dependencies {
         exclude("net.raphimc", "MinecraftAuth")
     }
 
-    // Nethernet (WebRTC) transport, the only Bedrock transport
+    implementation(libs.raknet) {
+        exclude("io.netty", "*")
+    }
+
+    // Nethernet (WebRTC) transport for Education Edition and Xbox peer connections
     implementation(libs.nethernet) {
         exclude("io.netty", "*")
     }
-    // NXS: registration with a signaling service the config names ("nxs" and "hybrid" signaling modes)
-    implementation(libs.nethernet.nxs) {
-        exclude("io.netty", "*")
-    }
     implementation(libs.webrtc.java)
-    // Sets NetworkM's log levels where the platform logs with Log4j2, which provides it
-    compileOnly(libs.log4j.core)
     // ACME automation for the Nethernet HTTP signaling certificate; acme4j's
     // CSR builder needs BouncyCastle's pkix module at runtime.
     implementation(libs.acme4j)
@@ -85,11 +77,10 @@ dependencies {
 
     // Network dependencies we are updating ourselves
     api(libs.netty.handler)
-    // PROXY protocol on HTTP signaling, and on the Java connection
     implementation(libs.netty.codec.haproxy)
-    // HTTP signaling and the Xbox signaling WebSocket. The nethernet library's
-    // io.netty dependencies are excluded above, so platforms that do not
-    // provide their own netty-codec-http (e.g. Standalone) need it bundled.
+    // Required by the Nethernet signaling WebSocket (TextWebSocketFrame etc.).
+    // The nethernet library excludes all io.netty deps above, so platforms that
+    // do not provide their own netty-codec-http (e.g. Standalone) need it bundled.
     api(libs.netty.codec.http)
 
     api(libs.netty.transport.native.epoll) { artifact { classifier = "linux-x86_64" } }
@@ -114,8 +105,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.gson.runtime) // Record support
     testImplementation(libs.mockito)
-    // NetherNetDebugLogging sets and restores levels in a real Log4j2 configuration
-    testImplementation(libs.log4j.core)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 
     // Annotation Processors
@@ -215,54 +204,20 @@ val generateGitProperties = tasks.register("generateGitProperties") {
     }
 }
 
-// Checks the local pack against the latest build's SHA-256 on every build, as a pack that is merely present
-// would never update in a local checkout. Offline, an existing pack is kept.
-val downloadIntegratedPack = tasks.register("downloadIntegratedPack") {
-    val packFile = file("src/main/resources/GeyserIntegratedPack.mcpack")
-    val api = "https://download.geysermc.org/v2/projects/geyserintegratedpack"
-    doLast {
-        val build = try {
-            groovy.json.JsonSlurper().parseText(URI("$api/versions/latest/builds/latest").toURL().readText()) as Map<*, *>
-        } catch (e: Exception) {
-            if (packFile.exists()) {
-                logger.warn("Could not check for a newer integrated pack ({}), keeping the existing one", e.toString())
-                return@doLast
-            }
-            throw GradleException("Cannot download the integrated pack from $api: $e", e)
-        }
-        val version = build["version"]
-        val number = build["build"]
-        val expected = ((build["downloads"] as Map<*, *>)["geyserintegratedpack"] as Map<*, *>)["sha256"] as String
-
-        if (packFile.exists() && sha256(packFile) == expected) {
-            logger.lifecycle("Integrated pack {} build {} is up to date", version, number)
-            return@doLast
-        }
-
-        packFile.parentFile.mkdirs()
-        val tmp = File(packFile.parentFile, packFile.name + ".tmp")
-        try {
-            URI("$api/versions/$version/builds/$number/downloads/geyserintegratedpack").toURL().openStream().use { input ->
-                tmp.outputStream().use { input.copyTo(it) }
-            }
-            if (sha256(tmp) != expected) {
-                throw GradleException("The downloaded integrated pack does not match its published SHA-256")
-            }
-            Files.move(tmp.toPath(), packFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            logger.lifecycle("Downloaded integrated pack {} build {}", version, number)
-        } finally {
-            tmp.delete()
-        }
-    }
-}
-
-fun sha256(file: File): String =
-    MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
-
 tasks.processResources {
-    dependsOn(downloadIntegratedPack)
     from(generateGitProperties) {
         into(".")
+    }
+
+    // Bundle the EduGeyser extension so EduGeyser auto-installs/updates it at runtime (the jar is
+    // extracted in GeyserImpl before the extension loader scans). Present -> embed it; absent with
+    // -PrequireBundledExtension -> fail (release guard); otherwise warn and build without it.
+    val bundledExtension = rootProject.file("bundled-extension/edu.jar")
+    when {
+        bundledExtension.exists() -> from(bundledExtension) { into("extensions-bundled") }
+        project.hasProperty("requireBundledExtension") ->
+            throw GradleException("requireBundledExtension is set but no bundled extension jar at $bundledExtension")
+        else -> logger.warn("No bundled extension jar at $bundledExtension - building EduGeyser without it")
     }
 }
 

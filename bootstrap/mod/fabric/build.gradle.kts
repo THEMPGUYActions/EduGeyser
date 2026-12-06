@@ -45,12 +45,10 @@ dependencies {
     shadowBundle(libs.protocol.connection)
     shadowBundle(libs.protocol.common)
     shadowBundle(libs.protocol.codec)
-    // NetworkM is relocated, so every module of it must be shaded: transport-common for the
-    // NetherNet transport, NXS on top of it, and RakNet only for the Protocol library's references to it
+    // RakNet API dependency, so it must be relocated along with it
     shadowBundle(libs.netty.transport.common)
+    shadowBundle(libs.raknet)
     shadowBundle(libs.nethernet)
-    shadowBundle(libs.nethernet.nxs)
-    shadowBundle(libs.netty.transport.raknet)
     shadowBundle(libs.mcprotocollib)
 
     // Shade + relocate configurate as we're using a fork
@@ -92,5 +90,12 @@ tasks {
             }
         )
         archiveBaseName.set("EduGeyser-Fabric")
+    }
+}
+
+modrinth {
+    loaders.add("fabric")
+    dependencies {
+        required.project("fabric-api")
     }
 }
