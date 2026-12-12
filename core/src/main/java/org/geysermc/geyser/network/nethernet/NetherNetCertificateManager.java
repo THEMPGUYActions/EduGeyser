@@ -25,14 +25,17 @@
 
 package org.geysermc.geyser.network.nethernet;
 
+import io.github.sendablemetatype.netty.channel.nethernet.signaling.http.TlsContextSelector;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
@@ -46,6 +49,7 @@ import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.geysermc.geyser.GeyserLogger;
 import org.shredzone.acme4j.Account;
 import org.shredzone.acme4j.AccountBuilder;
@@ -64,6 +68,8 @@ import org.shredzone.acme4j.util.CSRBuilder;
 import org.shredzone.acme4j.util.CertificateUtils;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.io.StringWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -72,14 +78,12 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
-import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -88,12 +92,8 @@ import java.security.PublicKey;
 import java.security.Signature;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
-import java.security.spec.ECGenParameterSpec;
-import java.security.spec.PKCS8EncodedKeySpec;
-import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -102,14 +102,16 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Automatic HTTPS for the NetherNet HTTP signaling listener: obtains and
  * renews a Let's Encrypt certificate for the server's public IP address
  * (current clients validate against the IP, so only IP certificates work).
  *
- * Active only when the operator has not supplied a manual
- * nethernet/cert.pem + key.pem pair. IP certificates come from the
+ * Active only when the operator supplies no certificate, neither through
+ * the bedrock.signaling.builtin.https keys of the config nor as
+ * nethernet/cert.pem and key.pem. IP certificates come from the
  * "shortlived" profile (about 6.5 days of validity), so renewal is a
  * first class loop: re issue at two thirds of the lifetime, roughly every
  * 4.5 days, and atomically swap the TLS context; signaling connections are
@@ -117,21 +119,30 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * Failure semantics are forgiving throughout: issuance needs port 80
  * (HTTP-01) or port 443 (TLS-ALPN-01) reachable from the internet during
- * the challenge. A port that cannot be bound falls through to the other
- * challenge type within the same attempt; a triggered challenge that fails
+ * the challenge. The type whose port HTTP signaling itself holds is never
+ * tried, as its listener could not bind (see {@link #challenges}); a port
+ * that cannot be bound falls through to the other challenge type within the
+ * same attempt; a triggered challenge that fails
  * validation kills its authorization (RFC 8555), so the preferred type also
  * alternates across retries for redundancy against one blocked port. Any
  * failure (ports busy, NAT, rate limits, no public IPv4) logs a warning,
- * backs off, and leaves the listener serving plaintext; clients silently
- * fall back to RakNet and nobody is locked out.
+ * backs off, and leaves the listener serving plaintext: TLS is refused, so
+ * clients fall back to plain HTTP and nobody is locked out.
  *
- * Deliberately configuration free: manual certificate files are the opt
- * out (they take precedence and this manager is never created), the
- * certified IP is the auto detected public address, and the Let's Encrypt
- * staging environment is reachable for testing via the
+ * Every issuance uses a fresh domain key, kept in memory until its
+ * certificate arrives; then the key and the certificate are written as one
+ * pair (see {@link #writePair}), so a crash never leaves a key beside the
+ * wrong certificate, and a failed renewal leaves the previous pair on disk
+ * and serving. The account key lasts as long as the Let's Encrypt account.
+ * Both key files have the one form {@link NetherNetKeyFiles} describes.
+ *
+ * Deliberately configuration free: a configured certificate or manual
+ * certificate files are the opt out (they take precedence and this manager
+ * is never created), the certified IP is the auto detected public address,
+ * and the Let's Encrypt staging environment is reachable for testing via the
  * geyser.nethernet.acme.staging system property.
  */
-public final class NetherNetCertificateManager implements AutoCloseable {
+public final class NetherNetCertificateManager implements TlsContextSelector, AutoCloseable {
 
     private static final String LOG_PREFIX = "[Nethernet] ";
     private static final Duration CHECK_INTERVAL = Duration.ofHours(6);
@@ -221,6 +232,8 @@ public final class NetherNetCertificateManager implements AutoCloseable {
         return thread;
     });
     private int consecutiveFailures;
+    /** The TCP port HTTP signaling holds, set by {@link #start} before the first pass. */
+    private volatile int signalingPort;
     // Environments where issuance can never succeed (LAN only, no public
     // reachability) should not warn every backoff period forever: the first
     // failure warns, repeats log at debug until something changes.
@@ -233,11 +246,24 @@ public final class NetherNetCertificateManager implements AutoCloseable {
     }
 
     /**
+     * The TLS context for a connection that asked for the server name, or
+     * null to withdraw TLS. This manager only holds IP certificates, which
+     * name no domain, so a client that dialed a domain (and sent it as SNI)
+     * gets none: refused TLS takes it to plain HTTP and its TOFU flow, while
+     * a certificate for the wrong name may end its join.
+     */
+    @Override
+    public SslContext select(String serverName) {
+        return serverName == null ? currentContext() : null;
+    }
+
+    /**
      * The TLS context to serve, or null while no valid certificate exists.
      * An expired certificate is withdrawn rather than served: clients treat
      * an invalid certificate as terminal for signaling and go to RakNet,
-     * while a server that refuses TLS outright sends 26.40 and later
-     * clients to plain HTTP and their TOFU flow, keeping NetherNet alive.
+     * which this server does not serve, while a server that refuses TLS
+     * outright sends clients to plain HTTP (26.40 and later with their TOFU
+     * flow), keeping NetherNet alive.
      * Consulted per connection, so withdrawal needs no rebind and reverses
      * itself the moment a renewal succeeds.
      */
@@ -261,7 +287,8 @@ public final class NetherNetCertificateManager implements AutoCloseable {
      * Publishes a freshly adopted or issued certificate atomically with its
      * expiry, unless a stock client would reject it, in which case TLS is
      * withdrawn instead: serving rejected material sends clients to RakNet,
-     * refusing TLS sends 26.40 and later to plain HTTP and their TOFU flow.
+     * which this server does not serve, while refusing TLS sends them to plain
+     * HTTP (26.40 and later with their TOFU flow).
      * For a certificate this manager just obtained from Let's Encrypt a
      * rejection is pathological (a JVM trust store without the ISRG root),
      * but the same gate applies to every certificate regardless of origin.
@@ -314,11 +341,11 @@ public final class NetherNetCertificateManager implements AutoCloseable {
     /**
      * Why a stock client would reject this chain, or null if it would not:
      * temporal validity and a path to the platform trust anchors, checked
-     * the way a client checks them. Deliberately unchecked: SAN matching
-     * (the server cannot know which address clients dial) and privately
-     * trusted certificates (a client with a hand loaded trust store is
-     * rejected here). Source agnostic; the manual certificate path applies
-     * the same gate.
+     * the way a client checks them. Deliberately unchecked: SAN matching,
+     * which depends on what each client dials and is decided per connection
+     * from its SNI (see the selectors), and privately trusted certificates
+     * (a client with a hand loaded trust store is rejected here). Source
+     * agnostic; the manual certificate path applies the same gate.
      */
     static String clientRejectionReason(List<X509Certificate> chain) {
         if (chain.isEmpty()) {
@@ -422,9 +449,58 @@ public final class NetherNetCertificateManager implements AutoCloseable {
      * Starts the maintenance loop: adopt a persisted certificate immediately
      * if still fresh, otherwise issue, then keep renewing at two thirds of
      * each certificate's lifetime.
+     *
+     * @param signalingPort the TCP port HTTP signaling is bound to; the
+     *                      challenge type that needs the same port is skipped
      */
-    public void start() {
+    public void start(int signalingPort) {
+        this.signalingPort = signalingPort;
+        String note = signalingPortNote(signalingPort);
+        if (note != null) {
+            logger.info(LOG_PREFIX + note);
+        }
         scheduler.execute(this::runMaintenance);
+    }
+
+    /** The two ACME challenge types, each answered on its own fixed TCP port. */
+    enum Challenge {
+        HTTP_01("HTTP-01", 80),
+        TLS_ALPN_01("TLS-ALPN-01", 443);
+
+        private final String label;
+        private final int port;
+
+        Challenge(String label, int port) {
+            this.label = label;
+            this.port = port;
+        }
+    }
+
+    /**
+     * The challenge types to try, the preferred one first, without the one
+     * whose port HTTP signaling holds: its listener would fail to bind on
+     * every attempt, and with signaling on 443 that left only HTTP-01 to
+     * fail over to without anyone saying why.
+     */
+    static List<Challenge> challenges(boolean preferTlsAlpn, int signalingPort) {
+        List<Challenge> preferred = preferTlsAlpn
+                ? List.of(Challenge.TLS_ALPN_01, Challenge.HTTP_01)
+                : List.of(Challenge.HTTP_01, Challenge.TLS_ALPN_01);
+        return preferred.stream().filter(challenge -> challenge.port != signalingPort).toList();
+    }
+
+    /** What the startup log says when HTTP signaling holds a challenge port, else null. */
+    static @Nullable String signalingPortNote(int signalingPort) {
+        for (Challenge held : Challenge.values()) {
+            if (held.port == signalingPort) {
+                Challenge left = challenges(false, signalingPort).getFirst();
+                return "HTTP signaling holds TCP port " + held.port + ", which " + held.label + " validation needs,"
+                        + " so Let's Encrypt validates this server over " + left.label + " alone: TCP port "
+                        + left.port + " must be free here and reachable from the internet whenever the certificate"
+                        + " is issued or renewed, about every 4.5 days";
+            }
+        }
+        return null;
     }
 
     private void runMaintenance() {
@@ -432,11 +508,19 @@ public final class NetherNetCertificateManager implements AutoCloseable {
             return;
         }
         Duration nextCheck = CHECK_INTERVAL;
-        try {
+        // The whole pass holds acme/, so recovery, adoption, conversion and
+        // issuance never interleave with another manager's
+        try (DirectoryLock ignored = DirectoryLock.acquire(acmeDir, logger)) {
             ensureCertificate();
             consecutiveFailures = 0;
             failureWarned = false;
         } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            if (closed) {
+                return; // close() interrupted the pass, waiting included
+            }
             consecutiveFailures++;
             long backoffMinutes = Math.min(RETRY_MAX.toMinutes(),
                     RETRY_BASE.toMinutes() << Math.min(consecutiveFailures - 1, 5));
@@ -447,8 +531,8 @@ public final class NetherNetCertificateManager implements AutoCloseable {
             }
             String message = LOG_PREFIX + "Certificate maintenance failed (" + detail
                     + "); retrying in " + backoffMinutes + " minutes. HTTP signaling stays "
-                    + (currentContext() != null ? "on the previous certificate" : "plaintext")
-                    + " and clients fall back to RakNet as needed";
+                    + (currentContext() != null ? "on the previous certificate"
+                            : "plaintext, so clients fall back to plain HTTP");
             // Warn once per failure streak; permanently unreachable servers
             // (LAN only) otherwise repeat this every backoff period forever.
             if (failureWarned) {
@@ -466,6 +550,10 @@ public final class NetherNetCertificateManager implements AutoCloseable {
     private void ensureCertificate() throws Exception {
         Path certFile = acmeDir.resolve("cert.pem");
         Path domainKeyFile = acmeDir.resolve("domain-key.pem");
+        // Before anything reads the pair: an issuance a crash interrupted is
+        // completed or discarded here, and what its writes left behind goes
+        recoverPair(certFile, domainKeyFile);
+        deleteTemporaries(acmeDir);
 
         if (Files.exists(certFile) && Files.exists(domainKeyFile)) {
             // Every way the persisted material can be unusable converges on
@@ -510,9 +598,9 @@ public final class NetherNetCertificateManager implements AutoCloseable {
                     try {
                         context = buildContext(certFile, domainKeyFile);
                     } catch (Exception e) {
-                        // Includes the key not being the certificate's
-                        // counterpart, which no retry can heal: only fresh
-                        // material can.
+                        // Includes a key that cannot be read or is not the
+                        // certificate's counterpart, which no retry can
+                        // heal: only fresh material can.
                         unusable = "the certificate and key are unusable together ("
                                 + (e.getMessage() != null ? e.getMessage() : e.toString()) + ")";
                     }
@@ -578,7 +666,7 @@ public final class NetherNetCertificateManager implements AutoCloseable {
         Session session = new Session(staging ? "acme://letsencrypt.org/staging" : "acme://letsencrypt.org");
         Account account = new AccountBuilder()
                 .agreeToTermsOfService()
-                .useKeyPair(loadOrCreateKeyPair(acmeDir.resolve("account-key.pem")))
+                .useKeyPair(loadOrCreateAccountKey(acmeDir.resolve("account-key.pem")))
                 .create(session);
 
         // IP identifiers are only issued under the short lived profile.
@@ -596,10 +684,12 @@ public final class NetherNetCertificateManager implements AutoCloseable {
             }
         }
 
-        KeyPair domainKeyPair = loadOrCreateKeyPair(domainKeyFile);
+        // A fresh key for every certificate, in memory until the certificate
+        // for it arrives, so a failed order leaves nothing on disk
+        KeyPair domainKey = NetherNetKeyFiles.generateP256();
         CSRBuilder csr = new CSRBuilder();
         csr.addIP(ip);
-        csr.sign(domainKeyPair);
+        csr.sign(domainKey);
         order.execute(csr.getEncoded());
 
         awaitStatus(CHALLENGE_TIMEOUT, "order", () -> {
@@ -610,7 +700,7 @@ public final class NetherNetCertificateManager implements AutoCloseable {
         Certificate certificate = order.getCertificate();
         StringWriter pem = new StringWriter();
         certificate.writeCertificate(pem);
-        writeAtomically(certFile, pem.toString());
+        writePair(certFile, domainKeyFile, domainKey, pem.toString());
 
         List<X509Certificate> chain = readChain(certFile);
         // Remember what was just issued, whatever the gate makes of it: a
@@ -618,6 +708,7 @@ public final class NetherNetCertificateManager implements AutoCloseable {
         // material, so ordering another cannot help and the manager falls
         // back to free adoption retries for exactly this leaf.
         replacementLeaf = chain.isEmpty() ? null : chain.get(0);
+        // Built from the files just written, which reads them back
         if (!adoptContext(buildContext(certFile, domainKeyFile), chain)) {
             // Surface the rejection as a maintenance failure so the backoff
             // retries adoption of the persisted certificate; a temporal
@@ -632,21 +723,30 @@ public final class NetherNetCertificateManager implements AutoCloseable {
      * Completes one authorization via HTTP-01 (port 80) or TLS-ALPN-01
      * (port 443). Ports are bound on demand and released right after the
      * validation; below 1024 they need privileges on Linux (setcap,
-     * authbind, or net.ipv4.ip_unprivileged_port_start). A port that cannot
-     * be bound falls through to the other challenge type; a triggered
+     * authbind, or net.ipv4.ip_unprivileged_port_start). The type whose port
+     * HTTP signaling holds is skipped, and a port that cannot be bound falls
+     * through to the other challenge type; a triggered
      * challenge that fails validation invalidates the whole authorization,
      * so no second type is attempted then (the retry alternates instead).
      */
     private void completeChallenge(Authorization auth, boolean preferTlsAlpn) throws Exception {
         StringBuilder bindFailures = new StringBuilder();
-        boolean[] tryAlpnFirst = preferTlsAlpn ? new boolean[]{true, false} : new boolean[]{false, true};
-        for (boolean alpn : tryAlpnFirst) {
-            if (alpn ? tryTlsAlpnChallenge(auth, bindFailures) : tryHttpChallenge(auth, bindFailures)) {
+        for (Challenge held : Challenge.values()) {
+            if (held.port == signalingPort) {
+                appendFailure(bindFailures, held.label + " skipped, as HTTP signaling holds port " + held.port);
+            }
+        }
+        for (Challenge challenge : challenges(preferTlsAlpn, signalingPort)) {
+            boolean validated = switch (challenge) {
+                case HTTP_01 -> tryHttpChallenge(auth, bindFailures);
+                case TLS_ALPN_01 -> tryTlsAlpnChallenge(auth, bindFailures);
+            };
+            if (validated) {
                 return;
             }
         }
-        throw new IllegalStateException("no usable ACME challenge (" + bindFailures
-                + "); grant the process port 80 or 443, or provide a manual certificate");
+        throw new IllegalStateException("no usable ACME challenge (" + bindFailures + "); let this process bind TCP"
+                + " port 80 or 443, whichever HTTP signaling does not hold, or provide a certificate");
     }
 
     /** @return true when validated; false when the challenge could not even start. */
@@ -773,49 +873,142 @@ public final class NetherNetCertificateManager implements AutoCloseable {
     }
 
     /**
-     * Loads a persisted P-256 keypair (private PKCS#8 and public SPKI PEM
-     * blocks in one file), generating and persisting one on first use.
+     * Loads the account key, kept for the account's life, or creates one on
+     * first use. An older two block file is rewritten in the one key file
+     * form on the way.
      */
-    private KeyPair loadOrCreateKeyPair(Path file) throws Exception {
+    private KeyPair loadOrCreateAccountKey(Path file) throws Exception {
         if (Files.exists(file)) {
             try {
-                String pem = Files.readString(file, StandardCharsets.UTF_8);
-                KeyFactory keyFactory = KeyFactory.getInstance("EC");
-                return new KeyPair(
-                        keyFactory.generatePublic(new X509EncodedKeySpec(readPemBlock(pem, "PUBLIC KEY"))),
-                        keyFactory.generatePrivate(new PKCS8EncodedKeySpec(readPemBlock(pem, "PRIVATE KEY"))));
+                return NetherNetKeyFiles.load(file, logger);
             } catch (Exception e) {
-                // An unreadable key file used to wedge issuance forever, and
-                // a torn one can even leave the private block loadable while
-                // the public block is gone, so the certificate keeps serving
-                // while renewal never succeeds again. Regenerating recovers.
-                // For the domain key any certificate issued against the old
-                // one is invalidated by the caller, which reissues with this
-                // one; for the account key the old ACME registration is
-                // abandoned rather than reused, so say which is happening.
+                // An unreadable key file used to wedge issuance forever.
+                // Replacing it registers a new account, which loses nothing
+                // but the old account's history.
                 logger.warning(LOG_PREFIX + "Replacing " + file.getFileName() + ", which is unreadable ("
-                        + (e.getMessage() != null ? e.getMessage() : e.toString()) + "). "
-                        + (file.getFileName().toString().startsWith("account")
-                                ? "A new Let's Encrypt account is registered and the previous one abandoned"
-                                : "A replacement certificate is requested for the new key"));
+                        + (e.getMessage() != null ? e.getMessage() : e.toString()) + "). A new Let's Encrypt account"
+                        + " is registered and the previous one abandoned");
             }
         }
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
-        generator.initialize(new ECGenParameterSpec("secp256r1"));
-        KeyPair pair = generator.generateKeyPair();
-        writeAtomically(file,
-                writePemBlock(pair.getPrivate().getEncoded(), "PRIVATE KEY")
-                        + writePemBlock(pair.getPublic().getEncoded(), "PUBLIC KEY"));
+        KeyPair pair = NetherNetKeyFiles.generateP256();
+        NetherNetKeyFiles.writeAtomically(file, NetherNetKeyFiles.writeSec1(pair));
         return pair;
     }
 
-    private static SslContext buildContext(Path certFile, Path domainKeyFile) throws Exception {
-        // The domain key file carries both PEM blocks; netty wants only the
-        // PKCS#8 private key, so hand it the isolated block.
-        String pem = Files.readString(domainKeyFile, StandardCharsets.UTF_8);
-        byte[] keyDer = readPemBlock(pem, "PRIVATE KEY");
-        java.security.PrivateKey key = KeyFactory.getInstance("EC")
-                .generatePrivate(new PKCS8EncodedKeySpec(keyDer));
+    /**
+     * Writes a freshly issued certificate and its key as one pair. Both are
+     * first written in full beside their final names, the key and then the
+     * certificate; the certificate's file appearing there commits the pair,
+     * and {@link #recoverPair} moves both into place. A crash at any point
+     * leaves the previous pair or the new one, never a key beside the wrong
+     * certificate: the next start completes a committed pair and discards an
+     * uncommitted one.
+     */
+    static void writePair(Path certFile, Path keyFile, KeyPair key, String chainPem) throws IOException {
+        NetherNetKeyFiles.writeAtomically(pending(keyFile), NetherNetKeyFiles.writeSec1(key));
+        NetherNetKeyFiles.writeAtomically(pending(certFile), chainPem);
+        recoverPair(certFile, keyFile);
+    }
+
+    /** Completes a committed pair write, or discards the key of one that never committed. */
+    static void recoverPair(Path certFile, Path keyFile) throws IOException {
+        Path pendingCert = pending(certFile);
+        Path pendingKey = pending(keyFile);
+        if (Files.exists(pendingCert)) {
+            // The key first: once the certificate is in place nothing marks
+            // the pair as unfinished. A pending certificate without a pending
+            // key means the key already moved.
+            if (Files.exists(pendingKey)) {
+                NetherNetKeyFiles.moveIntoPlace(pendingKey, keyFile);
+            }
+            NetherNetKeyFiles.moveIntoPlace(pendingCert, certFile);
+        } else {
+            Files.deleteIfExists(pendingKey);
+        }
+    }
+
+    /**
+     * Deletes the temporary files a crash left in acme/. Safe only under the
+     * {@link DirectoryLock}, as every write there happens under it.
+     */
+    static void deleteTemporaries(Path acmeDir) throws IOException {
+        try (var files = Files.list(acmeDir)) {
+            for (Path file : files.filter(NetherNetKeyFiles::isTemporary).toList()) {
+                Files.deleteIfExists(file);
+            }
+        }
+    }
+
+    /**
+     * Holds acme/ for one maintenance pass against every other certificate
+     * manager: in this process through a lock per directory, as a reload
+     * overlaps the old manager with the new one and Java file locks only
+     * work between processes, and in other processes through a file lock on
+     * {@code acme/lock}, as when two servers share one config folder. A
+     * second holder waits: the pass it waits for is bounded by the ACME
+     * timeouts, and afterwards it finds and adopts what that pass wrote.
+     */
+    static final class DirectoryLock implements AutoCloseable {
+        private static final Map<Path, ReentrantLock> IN_PROCESS = new ConcurrentHashMap<>();
+
+        private final ReentrantLock local;
+        private final FileChannel channel;
+        private final FileLock fileLock;
+
+        private DirectoryLock(ReentrantLock local, FileChannel channel, FileLock fileLock) {
+            this.local = local;
+            this.channel = channel;
+            this.fileLock = fileLock;
+        }
+
+        /** Waits until no other manager holds the directory, then holds it. */
+        static DirectoryLock acquire(Path acmeDir, GeyserLogger logger) throws IOException, InterruptedException {
+            Files.createDirectories(acmeDir);
+            Path directory = acmeDir.toRealPath();
+            ReentrantLock local = IN_PROCESS.computeIfAbsent(directory, key -> new ReentrantLock());
+            if (!local.tryLock()) {
+                logger.debug(LOG_PREFIX + "Waiting for the previous certificate manager to finish with " + directory);
+                local.lockInterruptibly();
+            }
+            FileChannel channel = null;
+            try {
+                channel = FileChannel.open(directory.resolve("lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                FileLock fileLock = channel.tryLock();
+                if (fileLock == null) {
+                    logger.info(LOG_PREFIX + "Another process that uses this config folder is managing the HTTP"
+                            + " signaling certificate in " + directory + "; waiting for it to finish");
+                    // Interruptible: a close() of this manager ends the wait
+                    fileLock = channel.lock();
+                }
+                return new DirectoryLock(local, channel, fileLock);
+            } catch (IOException | RuntimeException e) {
+                if (channel != null) {
+                    channel.close();
+                }
+                local.unlock();
+                throw e;
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            try {
+                fileLock.release();
+                channel.close();
+            } finally {
+                local.unlock();
+            }
+        }
+    }
+
+    private static Path pending(Path file) {
+        return file.resolveSibling(file.getFileName() + ".next");
+    }
+
+    private SslContext buildContext(Path certFile, Path domainKeyFile) throws Exception {
+        // Rewrites a domain key file of an older form, which the next
+        // renewal replaces anyway
+        PrivateKey key = NetherNetKeyFiles.load(domainKeyFile, logger).getPrivate();
         CertificateFactory factory = CertificateFactory.getInstance("X.509");
         List<X509Certificate> chain;
         try (var in = Files.newInputStream(certFile)) {
@@ -826,46 +1019,13 @@ public final class NetherNetCertificateManager implements AutoCloseable {
             throw new IllegalStateException("the certificate file holds no certificate");
         }
         // netty builds a context from a mismatched pair without complaint,
-        // producing handshakes no client can verify. The pair can drift
-        // apart here the same way it can on the manual path: an interrupted
-        // issuance leaves a new key beside the old certificate.
+        // producing handshakes no client can verify. Pairs are written as
+        // one (see writePair), but the files are the operator's to touch.
         String mismatch = keyMismatchReason(key, chain.get(0).getPublicKey());
         if (mismatch != null) {
             throw new IllegalStateException(mismatch);
         }
         return SslContextBuilder.forServer(key, chain.toArray(new X509Certificate[0])).build();
-    }
-
-    /**
-     * Replaces a file in one step. A crash or full disk mid write must not
-     * leave truncated material behind: a torn certificate wedges adoption
-     * and a torn key file can silently split into a state where the served
-     * certificate still works but renewal can never succeed again.
-     */
-    private static void writeAtomically(Path file, String content) throws IOException {
-        Path parent = file.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
-        Path tempFile = file.resolveSibling(file.getFileName() + ".tmp");
-        try {
-            Files.writeString(tempFile, content, StandardCharsets.UTF_8);
-            try {
-                Files.move(tempFile, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tempFile, file, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } finally {
-            // A failed write or move must not strand the temporary file; the
-            // name is fixed, so a leftover would only be overwritten, but
-            // leaving debris in the operator's config folder is worse. A
-            // successful move already removed it, so this is normally a no
-            // op, and its own failure must not replace the real cause.
-            try {
-                Files.deleteIfExists(tempFile);
-            } catch (Exception ignored) {
-            }
-        }
     }
 
     /** The certificate chain from a PEM file, leaf first. */
@@ -876,23 +1036,6 @@ public final class NetherNetCertificateManager implements AutoCloseable {
         }
     }
 
-    private static byte[] readPemBlock(String pem, String label) {
-        String begin = "-----BEGIN " + label + "-----";
-        String end = "-----END " + label + "-----";
-        int start = pem.indexOf(begin);
-        int stop = pem.indexOf(end);
-        if (start < 0 || stop < 0) {
-            throw new IllegalArgumentException("missing " + label + " PEM block");
-        }
-        return Base64.getDecoder().decode(pem.substring(start + begin.length(), stop).replaceAll("\\s", ""));
-    }
-
-    private static String writePemBlock(byte[] der, String label) {
-        return "-----BEGIN " + label + "-----\n"
-                + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.UTF_8)).encodeToString(der)
-                + "\n-----END " + label + "-----\n";
-    }
-
     @Override
     public void close() {
         closed = true;
@@ -901,11 +1044,11 @@ public final class NetherNetCertificateManager implements AutoCloseable {
 
     /** Presents the TLS-ALPN-01 challenge certificate on port 443; the handshake is the validation. */
     private static final class TlsAlpnChallengeServer implements AutoCloseable {
-        private NioEventLoopGroup group;
+        private EventLoopGroup group;
         private Channel channel;
 
         void bind(SslContext challengeContext) throws Exception {
-            group = new NioEventLoopGroup(1);
+            group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
             ServerBootstrap bootstrap = new ServerBootstrap();
             bootstrap.group(group)
                     .channel(NioServerSocketChannel.class)
@@ -947,11 +1090,11 @@ public final class NetherNetCertificateManager implements AutoCloseable {
         private static final String CHALLENGE_PATH = "/.well-known/acme-challenge/";
 
         final Map<String, String> tokens = new ConcurrentHashMap<>();
-        private NioEventLoopGroup group;
+        private EventLoopGroup group;
         private Channel channel;
 
         void bind() throws Exception {
-            group = new NioEventLoopGroup(1);
+            group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
             ServerBootstrap bootstrap = new ServerBootstrap();
             bootstrap.group(group)
                     .channel(NioServerSocketChannel.class)

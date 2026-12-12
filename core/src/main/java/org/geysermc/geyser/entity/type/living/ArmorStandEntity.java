@@ -119,9 +119,25 @@ public class ArmorStandEntity extends LivingEntity {
     }
 
     @Override
+    protected void moveLerpStep(Vector3f position) {
+        if (secondEntity != null) {
+            // Teleported, so the name tag snaps along with the step
+            secondEntity.moveAbsoluteRaw(position, yaw, pitch, headYaw, onGround, true);
+        }
+        setOffset(getYOffset());
+        super.moveLerpStep(position);
+    }
+
+    @Override
     public void updateNametag(@Nullable Team team) {
-        // unlike all other LivingEntities, armor stands are not affected by team nametag visibility
-        super.updateNametag(team, passengers.isEmpty());
+        // Unlike all other LivingEntities, Java only checks if the custom name is visible for armor stands;
+        // team nametag visibility and passengers don't hide it
+        super.updateNametag(team, true);
+    }
+
+    @Override
+    protected boolean passengersHideNametag() {
+        return false;
     }
 
     @Override

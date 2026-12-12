@@ -29,6 +29,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonPrimitive;
 import com.google.gson.JsonSerializationContext;
 import com.google.gson.JsonSerializer;
+import io.netty.util.NetUtil;
 import org.spongepowered.configurate.ConfigurationNode;
 import org.spongepowered.configurate.ConfigurationOptions;
 import org.spongepowered.configurate.interfaces.InterfaceDefaultOptions;
@@ -40,7 +41,9 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.lang.reflect.Type;
+import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 
 public class AsteriskSerializer implements JsonSerializer<String> {
     public static final String[] NON_SENSITIVE_ADDRESSES = {"", "0.0.0.0", "localhost", "127.0.0.1", "auto", "unknown"};
@@ -64,23 +67,42 @@ public class AsteriskSerializer implements JsonSerializer<String> {
         }
 
         try {
-            InetAddress address = InetAddress.getByName(ip);
-            if (address.isAnyLocalAddress() || address.isSiteLocalAddress() || address.isLoopbackAddress()) {
-                return false;
-            }
+            return isSensitiveIp(InetAddress.getByName(ip));
         } catch (Exception e) {
-            // Ignore
+            return true;
         }
+    }
 
-        return true;
+    private static boolean isSensitiveIp(InetAddress address) {
+        return !address.isAnyLocalAddress() && !address.isSiteLocalAddress() && !address.isLoopbackAddress();
     }
 
     /**
-     * Options for writing a config into a dump, censoring its {@link Asterisk} values.
+     * A value for a dump, censored the same way as an {@link Asterisk} value: "***" unless it is a wildcard, local
+     * or loopback address, or the dump is full.
+     */
+    public static String censor(String value) {
+        return showSensitive || !isSensitiveIp(value) ? value : "***";
+    }
+
+    /**
+     * An address and port for a dump, the address censored the same way as an {@link Asterisk} value.
+     */
+    public static String censor(InetSocketAddress endpoint) {
+        InetAddress address = endpoint.getAddress();
+        if (address != null && (showSensitive || !isSensitiveIp(address))) {
+            return NetUtil.toSocketAddressString(endpoint);
+        }
+        return (address instanceof Inet6Address ? "[***]:" : "***:") + endpoint.getPort();
+    }
+
+    /**
+     * Options for writing a config into a dump, censoring its {@link Asterisk} and {@link Secret} values.
      */
     public static ConfigurationOptions dumpOptions() {
         return InterfaceDefaultOptions.addTo(ConfigurationOptions.defaults(), builder ->
-                builder.addProcessor(Asterisk.class, CONFIGURATE_SERIALIZER))
+                builder.addProcessor(Asterisk.class, CONFIGURATE_SERIALIZER)
+                    .addProcessor(Secret.class, String.class, CONFIGURATE_SECRET))
             .shouldCopyDefaults(false);
     }
 
@@ -108,9 +130,33 @@ public class AsteriskSerializer implements JsonSerializer<String> {
         }
     }
 
+    /**
+     * Censors a value that is never safe to publish, such as a token or a password.
+     * <p>
+     * Unlike {@link Asterisk} this ignores {@code showSensitive}, so a full dump censors it too: a
+     * dump is routinely posted to a public paste, and a reader helping with support has no use for
+     * the secret itself. An empty value is left alone so that "not configured" stays visible.
+     */
+    private static final Processor.Factory<Secret, String> CONFIGURATE_SECRET = (data, fieldType) -> (value, destination) -> {
+        if (value == null || value.isEmpty()) {
+            return;
+        }
+        try {
+            destination.set("***");
+        } catch (SerializationException e) {
+            throw new RuntimeException("Unable to censor a secret", e); // Error over silently printing a secret.
+        }
+    };
+
     @Target({ElementType.FIELD, ElementType.METHOD})
     @Retention(RetentionPolicy.RUNTIME)
     public @interface Asterisk {
+
+    }
+
+    @Target({ElementType.FIELD, ElementType.METHOD})
+    @Retention(RetentionPolicy.RUNTIME)
+    public @interface Secret {
 
     }
 }

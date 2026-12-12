@@ -41,6 +41,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 import org.cloudburstmc.nbt.NbtList;
 import org.cloudburstmc.nbt.NbtMap;
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket;
+import org.geysermc.adventure.text.serializer.nbt.HeterogeneousNbtList;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.registry.java.JavaRegistries;
 import org.geysermc.geyser.session.GeyserSession;
@@ -48,6 +49,7 @@ import org.geysermc.geyser.text.ChatColor;
 import org.geysermc.geyser.text.ChatDecoration;
 import org.geysermc.geyser.text.GeyserLocale;
 import org.geysermc.geyser.text.MinecraftTranslationRegistry;
+import org.geysermc.geyser.util.SignUtils;
 import org.geysermc.mcprotocollib.protocol.data.DefaultComponentSerializer;
 import org.geysermc.mcprotocollib.protocol.data.game.Holder;
 import org.geysermc.mcprotocollib.protocol.data.game.chat.ChatType;
@@ -67,6 +69,7 @@ public class MessageTranslator {
 
     private static final LegacyComponentSerializer LEGACY_JAVA_SERIALIZER = LegacyComponentSerializer.legacySection();
     private static final LegacyComponentSerializer BEDROCK_SERIALIZER;
+    private static final LegacyComponentSerializer NO_COLOR_SERIALIZER;
     private static final String BEDROCK_COLORS;
     private static final String BEDROCK_DECORATIONS;
 
@@ -145,6 +148,16 @@ public class MessageTranslator {
                 .formats(formats)
                 .flattener(flattener)
                 .build();
+
+        NO_COLOR_SERIALIZER = LegacyComponentSerializer.legacySection().toBuilder()
+            .formats(List.of(
+                CharacterAndFormat.OBFUSCATED,
+                CharacterAndFormat.BOLD,
+                CharacterAndFormat.ITALIC,
+                CharacterAndFormat.WHITE
+            ))
+            .flattener(flattener)
+            .build();
 
         // Cache all the legacy character codes and formats
 
@@ -240,6 +253,14 @@ public class MessageTranslator {
 
             return "";
         }
+    }
+
+    public static String convertNoColorMessage(Component message, String locale) {
+        // Translate the component
+        message = RENDERER.render(message, locale);
+
+        // Wait what, color? Yes! LegacyComponentSerializer NoSuchElementExceptions with no colors present, so we add white and remove!
+        return NO_COLOR_SERIALIZER.serialize(message).replace("" + LegacyComponentSerializer.SECTION_CHAR + CharacterAndFormat.WHITE.character(), "");
     }
 
     /**
@@ -468,25 +489,29 @@ public class MessageTranslator {
 
     /* ===== Java (NBT) component deserialisation ===== */
 
-    public static Component componentFromNbtTag(Object nbtTag) {
+    public static Component componentFromNbtTag(@Nullable Object nbtTag) {
+        if (nbtTag == null) {
+            return Component.empty();
+        }
         return DefaultComponentSerializer.nbt().deserialize(nbtTag);
     }
 
-    public static List<String> signTextFromNbtTag(GeyserSession session, List<?> nbtTag) {
+    public static List<String> signTextFromNbtTag(GeyserSession session, Object nbtTag) {
         // Try to parse the entire list as a component, which should work because the serializer allows deserializing a list of components,
         // then convert each child component separately
-        // We have to convert signt text this way because the list can be a combination of e.g. compound tags and string tags wrapped in a compound (a heterogeneous NBT list)
+        // We have to convert sign text this way because the list can be a combination of e.g. compound tags and string tags wrapped in a compound (a heterogeneous NBT list)
+
+        if (!(nbtTag instanceof NbtList<?> list)) {
+            GeyserImpl.getInstance().getLogger().debug("Failed to translate sign text from NBT tag: " + nbtTag + " (was not a list of components)");
+            return List.of(ERROR_MESSAGE);
+        }
+
+        List<Object> components = HeterogeneousNbtList.tryUnwrap(list);
 
         try {
-            Component fullText = componentFromNbtTag(nbtTag);
-            if (fullText.children().isEmpty()) {
-                return List.of(convertMessageRaw(fullText, session.locale()));
-            }
-
-            List<String> messages = new ArrayList<>(fullText.children().size() + 1);
-            messages.add(convertMessageRaw(fullText.children(List.of()), session.locale()));
-            for (Component child : fullText.children()) {
-                messages.add(convertMessageRaw(child, session.locale()));
+            List<String> messages = new ArrayList<>(components.size());
+            for (Object component : components) {
+                messages.add(convertMessageRaw(componentFromNbtTag(component), session.locale()));
             }
             return Collections.unmodifiableList(messages);
         } catch (RuntimeException exception) {
@@ -517,6 +542,90 @@ public class MessageTranslator {
     }
 
     /* ===== Utility methods ===== */
+
+    public static String wrapLines(String text, int width) {
+        List<String> lines = new ArrayList<>();
+        // Bedrock only keeps colors across new lines, so carry the formatting over and reapply it to every line
+        String formatting = "";
+        for (String line : text.split("\n", -1)) {
+            formatting = wrapLine(formatting, line, width, lines);
+        }
+
+        return String.join("\n", lines);
+    }
+
+    /**
+     * @return the formatting active at the end of the line
+     */
+    private static String wrapLine(String prefix, String line, int width, List<String> lines) {
+        String formatting = prefix;
+        boolean bold = prefix.contains(ChatColor.BOLD);
+        int start = 0;
+        int lineWidth = 0;
+
+        int lastSpace = -1;
+        String formattingAtSpace = "";
+        boolean boldAtSpace = false;
+
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == ChatColor.ESCAPE && i + 1 < line.length()) {
+                char code = Character.toLowerCase(line.charAt(++i));
+                if (code == 'r') {
+                    formatting = "";
+                    bold = false;
+                } else if (Character.digit(code, 16) != -1) {
+                    // Colors reset any other formatting
+                    formatting = ChatColor.ESCAPE + String.valueOf(code);
+                    bold = false;
+                } else {
+                    formatting += ChatColor.ESCAPE + String.valueOf(code);
+                    bold |= code == 'l';
+                }
+                continue;
+            }
+
+            if (c == ' ') {
+                lastSpace = i;
+                formattingAtSpace = formatting;
+                boldAtSpace = bold;
+            }
+
+            int charWidth = SignUtils.getCharacterWidth(c) + (bold ? 1 : 0);
+            if (lineWidth > 0 && lineWidth + charWidth > width) {
+                if (lastSpace > start) {
+                    // Break at the last space, which Java drops
+                    addLine(prefix + line.substring(start, lastSpace), lines);
+                    start = lastSpace + 1;
+                    formatting = formattingAtSpace;
+                    bold = boldAtSpace;
+                } else {
+                    addLine(prefix + line.substring(start, i), lines);
+                    start = i;
+                }
+                prefix = formatting;
+                lineWidth = 0;
+                lastSpace = -1;
+                // Rescan from the start of the new line
+                i = start - 1;
+                continue;
+            }
+            lineWidth += charWidth;
+        }
+        addLine(prefix + line.substring(start), lines);
+        return formatting;
+    }
+
+    private static void addLine(String line, List<String> lines) {
+        // Lines with only formatting codes don't render, so give them something to show
+        for (int i = 0; i < line.length(); i++) {
+            if (line.charAt(i) != ChatColor.ESCAPE || ++i >= line.length()) {
+                lines.add(line);
+                return;
+            }
+        }
+        lines.add(line.isEmpty() ? line : line + " ");
+    }
 
     public static void handleChatPacket(GeyserSession session, Component message, Holder<ChatType> chatTypeHolder, Component targetName, Component sender, @Nullable UUID senderUuid) {
         TextPacket textPacket = new TextPacket();
