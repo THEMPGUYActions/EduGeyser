@@ -28,7 +28,9 @@ package org.geysermc.geyser;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import io.netty.channel.epoll.Epoll;
+import io.netty.util.NettyRuntime;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import io.netty.util.internal.SystemPropertyUtil;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.Setter;
@@ -74,8 +76,6 @@ import org.geysermc.geyser.api.util.PlatformType;
 import org.geysermc.geyser.command.CommandRegistry;
 import org.geysermc.geyser.configuration.GeyserConfig;
 import org.geysermc.geyser.configuration.GeyserPluginConfig;
-import org.geysermc.geyser.education.EducationServices;
-import org.geysermc.geyser.education.LegacyExtensionMigration;
 import org.geysermc.geyser.erosion.UnixSocketClientListener;
 import org.geysermc.geyser.event.GeyserEventBus;
 import org.geysermc.geyser.event.type.SessionDisconnectEventImpl;
@@ -83,8 +83,8 @@ import org.geysermc.geyser.extension.GeyserExtensionManager;
 import org.geysermc.geyser.impl.MinecraftVersionImpl;
 import org.geysermc.geyser.level.BedrockDimension;
 import org.geysermc.geyser.level.WorldManager;
+import org.geysermc.geyser.network.RaknetServer;
 import org.geysermc.geyser.network.bedrock.GameProtocol;
-import org.geysermc.geyser.network.nethernet.NetherNetPortProperties;
 import org.geysermc.geyser.network.nethernet.NethernetManagerImpl;
 import org.geysermc.geyser.ping.GeyserLegacyPingPassthrough;
 import org.geysermc.geyser.registry.Registries;
@@ -117,12 +117,14 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.Key;
 import java.text.DecimalFormat;
 import java.util.Collections;
@@ -187,9 +189,9 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
 
     private ScoreboardUpdater scoreboardUpdater;
 
+    private RaknetServer geyserServer;
     private NethernetManagerImpl nethernetManagerImpl;
     private EducationUuidScheme educationUuidScheme = EducationUuidScheme.MODERN;
-    private @Nullable EducationServices educationServices;
     private final GeyserBootstrap bootstrap;
 
     private final GeyserEventBus eventBus;
@@ -233,10 +235,32 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
         GeyserLocale.finalizeDefaultLocale(this);
 
         /* Load Extensions */
-        // Before the loader scans, so the old education extension cannot load next to core's own
-        LegacyExtensionMigration.run(bootstrap.getConfigFolder(), bootstrap.getGeyserLogger());
+        // Stage the bundled education extension (if this build includes one) before the loader
+        // scans, so the extensions/update swap installs or updates it by id.
+        extractBundledExtension();
         this.extensionManager.init();
         this.eventBus.fire(new GeyserPreInitializeEvent(this.extensionManager, this.eventBus));
+    }
+
+    /**
+     * Stages the extension bundled inside this EduGeyser build (if any) into the extensions update
+     * folder before the loader runs, so Geyser's by-id update swap installs or updates it. Best
+     * effort: a missing resource or IO error is logged and never blocks startup.
+     */
+    private void extractBundledExtension() {
+        GeyserLogger logger = bootstrap.getGeyserLogger();
+        try (InputStream stream = GeyserImpl.class.getResourceAsStream("/extensions-bundled/edu.jar")) {
+            if (stream == null) {
+                // This build was assembled without a bundled extension; nothing to stage.
+                return;
+            }
+            Path updateFolder = bootstrap.getConfigFolder().resolve("extensions").resolve("update");
+            Files.createDirectories(updateFolder);
+            Files.copy(stream, updateFolder.resolve("edu.jar"), StandardCopyOption.REPLACE_EXISTING);
+            logger.debug("Staged the bundled education extension for installation.");
+        } catch (IOException e) {
+            logger.warning("Could not stage the bundled education extension: " + e.getMessage());
+        }
     }
 
     public void initialize() {
@@ -268,8 +292,6 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
         // Load the education UUID scheme early; a misconfigured scheme aborts startup
         // rather than risk silently re-IDing education players.
         this.educationUuidScheme = EducationUuidSchemeLoader.load(bootstrap.getConfigFolder(), logger);
-        // Also loads the tenant whitelist, which must be in place before players can connect
-        this.educationServices = new EducationServices(this);
 
         eventBus.subscribe(this, GeyserDefineCustomBlocksEvent.class, BuiltInMappings::registerBlocks);
         eventBus.subscribe(this, GeyserDefineCustomItemsEvent.class, BuiltInMappings::registerItems);
@@ -339,22 +361,15 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
         Registries.RESOURCE_PACKS.load();
         Registries.WAYPOINT_STYLE_MAPPINGS.load();
 
-        if (!Boolean.getBoolean("Geyser.HideProxyProtocolWarnings")) {
-            // Warnings to users who enable options that they might not need.
-            if (!config.advanced().bedrock().haproxyProtocolWhitelistedIps().isEmpty()) {
-                logger.warning("Geyser is configured to expect HAProxy protocol on HTTP signaling, the TCP side of the Bedrock port.");
-                logger.warning("If you do not know what this is, open the Geyser config, and empty \"haproxy-protocol-whitelisted-ips\" under the \"advanced/bedrock\" section.");
-            }
+        // Warnings to users who enable options that they might not need.
+        if (config.advanced().bedrock().useHaproxyProtocol()) {
+            logger.warning("Geyser is configured to expect HAProxy protocol for incoming Bedrock connections.");
+            logger.warning("If you do not know what this is, open the Geyser config, and set \"use-haproxy-protocol\" under the  \"advanced/bedrock\" section to \"false\".");
+        }
 
-            if (!config.advanced().bedrock().webrtcProxyProtocolRelays().isEmpty()) {
-                logger.warning("Geyser is configured to expect PROXY protocol on the UDP side of the Bedrock port, so players can only reach NetherNet through the relays in \"webrtc-proxy-protocol-relays\".");
-                logger.warning("If you do not know what this is, open the Geyser config, and empty \"webrtc-proxy-protocol-relays\" under the \"advanced/bedrock\" section.");
-            }
-
-            if (config.advanced().java().useHaproxyProtocol()) {
-                logger.warning("Geyser is configured to use proxy protocol when connecting to the Java server.");
-                logger.warning("If you do not know what this is, open the Geyser config, and set \"use-haproxy-protocol\" under the  \"advanced/java\" section to \"false\".");
-            }
+        if (config.advanced().java().useHaproxyProtocol()) {
+            logger.warning("Geyser is configured to use proxy protocol when connecting to the Java server.");
+            logger.warning("If you do not know what this is, open the Geyser config, and set \"use-haproxy-protocol\" under the  \"advanced/java\" section to \"false\".");
         }
 
         if (!config.advanced().bedrock().validateBedrockLogin()) {
@@ -374,19 +389,16 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
             return;
         }
 
-        // -DgeyserUdpPort and -DpluginUdpPort keep the names hosting panels set. They take a port, or "server" for the
-        // Java server's, and set the Bedrock port for TCP and UDP: NetherNet's UDP port follows it even over
-        // "webrtc-port", HTTP signaling's TCP port unless "port" under "signaling" is set (see NetherNetPortProperties)
         String geyserUdpPort = System.getProperty("geyserUdpPort", "");
         String pluginUdpPort = geyserUdpPort.isEmpty() ? System.getProperty("pluginUdpPort", "") : geyserUdpPort;
         if ("-1".equals(pluginUdpPort)) {
             throw new UnsupportedOperationException("This hosting/service provider does not support applications running on the UDP port");
         }
+        boolean portPropertyApplied = false;
         String pluginUdpAddress = System.getProperty("geyserUdpAddress", System.getProperty("pluginUdpAddress", ""));
 
-        boolean pluginPlatform = platformType() != PlatformType.STANDALONE;
-        int javaPort = pluginPlatform ? bootstrap.getServerPort() : -1;
-        if (pluginPlatform) {
+        if (platformType() != PlatformType.STANDALONE) {
+            int javaPort = bootstrap.getServerPort();
             String serverAddress = bootstrap.getServerBindAddress();
             if (!serverAddress.isEmpty() && !"0.0.0.0".equals(serverAddress)) {
                 config.java().address(serverAddress);
@@ -406,6 +418,19 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
                 config.java().port(javaPort);
             }
 
+            boolean forceMatchServerPort = "server".equals(pluginUdpPort);
+            if ((config.bedrock().cloneRemotePort() || forceMatchServerPort) && javaPort != -1) {
+                config.bedrock().port(javaPort);
+                if (forceMatchServerPort) {
+                    if (geyserUdpPort.isEmpty()) {
+                        logger.info("Port set from system generic property to match Java server.");
+                    } else {
+                        logger.info("Port set from system property to match Java server.");
+                    }
+                    portPropertyApplied = true;
+                }
+            }
+
             if ("server".equals(pluginUdpAddress)) {
                 String address = bootstrap.getServerBindAddress();
                 if (!address.isEmpty()) {
@@ -414,6 +439,17 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
             } else if (!pluginUdpAddress.isEmpty()) {
                 config.bedrock().address(pluginUdpAddress);
             }
+
+            if (!portPropertyApplied && !pluginUdpPort.isEmpty()) {
+                int port = Integer.parseInt(pluginUdpPort);
+                config.bedrock().port(port);
+                if (geyserUdpPort.isEmpty()) {
+                    logger.info("Port set from generic system property: " + port);
+                } else {
+                    logger.info("Port set from system property: " + port);
+                }
+            }
+
 
             if (platformType() != PlatformType.VIAPROXY) {
                 boolean floodgatePresent = bootstrap.testFloodgatePluginPresent();
@@ -429,31 +465,24 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
             }
         }
 
-        // clone-remote-port and the UDP port property, then NetherNet's own port properties
-        NetherNetPortProperties.apply(config.bedrock(), pluginPlatform, javaPort, System::getProperty, logger);
-
-        String signalingModeProperty = System.getProperty("geyserSignalingMode", "");
-        if (!signalingModeProperty.isEmpty()) {
+        // Now that the Bedrock port may have been changed, also check the broadcast port (configurable on all platforms)
+        String broadcastPort = System.getProperty("geyserBroadcastPort", "");
+        if (!broadcastPort.isEmpty()) {
             try {
-                GeyserConfig.SignalingConfig.Mode mode = GeyserConfig.SignalingConfig.Mode.valueOf(signalingModeProperty.toUpperCase(Locale.ROOT));
-                config.bedrock().signaling().mode(mode);
-                logger.info("Signaling mode set from system property: " + mode.name().toLowerCase(Locale.ROOT));
-            } catch (IllegalArgumentException e) {
-                logger.error("Invalid signaling mode from system property: " + signalingModeProperty
-                        + "! Use \"builtin\", \"hybrid\" or \"nxs\". Defaulting to the configured signaling mode.");
+                int parsedPort = Integer.parseInt(broadcastPort);
+                if (parsedPort < 1 || parsedPort > 65535) {
+                    throw new NumberFormatException("The broadcast port must be between 1 and 65535 inclusive!");
+                }
+                config.advanced().bedrock().broadcastPort(parsedPort);
+                logger.info("Broadcast port set from system property: " + parsedPort);
+            } catch (NumberFormatException e) {
+                logger.error(String.format("Invalid broadcast port from system property: %s! Defaulting to configured port.", broadcastPort + " (" + e.getMessage() + ")"));
             }
         }
 
-        String stunDiscoveryProperty = System.getProperty("geyserStunDiscovery", "");
-        if (!stunDiscoveryProperty.isEmpty()) {
-            if (stunDiscoveryProperty.equalsIgnoreCase("true") || stunDiscoveryProperty.equalsIgnoreCase("false")) {
-                boolean stunDiscovery = Boolean.parseBoolean(stunDiscoveryProperty);
-                config.bedrock().signaling().stunDiscovery(stunDiscovery);
-                logger.info("STUN discovery set from system property: " + stunDiscovery);
-            } else {
-                logger.error("Invalid STUN discovery from system property: " + stunDiscoveryProperty
-                        + "! Use \"true\" or \"false\". Defaulting to the configured STUN discovery.");
-            }
+        // It's set to 0 only if no system property or manual config value was set
+        if (config.advanced().bedrock().broadcastPort() == 0) {
+            config.advanced().bedrock().broadcastPort(config.bedrock().port());
         }
 
         if (!(config instanceof GeyserPluginConfig)) {
@@ -480,8 +509,36 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
             logger.debug("Epoll is not available; Erosion's Unix socket handling will not work.");
         }
 
-        // NetherNet is the only Bedrock transport
-        startNethernet();
+        int bedrockThreadCount = Integer.getInteger("Geyser.BedrockNetworkThreads", -1);
+        if (bedrockThreadCount == -1) {
+            // Copy the code from Netty's default thread count fallback
+            bedrockThreadCount = Math.max(1, SystemPropertyUtil.getInt("io.netty.eventLoopThreads", NettyRuntime.availableProcessors() * 2));
+        }
+
+        this.geyserServer = new RaknetServer(this, bedrockThreadCount);
+        this.geyserServer.bind(new InetSocketAddress(config.bedrock().address(), config.bedrock().port()))
+            .whenComplete((avoid, throwable) -> {
+                String address = config.bedrock().address();
+                String port = String.valueOf(config.bedrock().port()); // otherwise we get commas
+
+                if (throwable == null) {
+                    if ("0.0.0.0".equals(address)) {
+                        // basically just hide it in the log because some people get confused and try to change it
+                        logger.info(brand(GeyserLocale.getLocaleStringLog("geyser.core.start.ip_suppressed", port)));
+                    } else {
+                        logger.info(brand(GeyserLocale.getLocaleStringLog("geyser.core.start", address, port)));
+                    }
+                } else {
+                    logger.severe(GeyserLocale.getLocaleStringLog("geyser.core.fail", address, port));
+                    if (!"0.0.0.0".equals(address)) {
+                        logger.info(Component.text("Suggestion: try setting `address` under `bedrock` in the Geyser config back to 0.0.0.0", NamedTextColor.GREEN));
+                        logger.info(Component.text("Then, restart this server.", NamedTextColor.GREEN));
+                    }
+                }
+            }).join();
+
+        // Initialize Nethernet (WebRTC) transport
+        initializeNethernet();
 
         if (config.java().authType() == AuthType.FLOODGATE) {
             try {
@@ -508,8 +565,6 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
         if (isReloading) {
             this.eventBus.fire(new GeyserPostReloadEvent(this.extensionManager, this.eventBus));
         } else {
-            // Where the education extension started; a reload leaves join codes and the server list running
-            educationServices.start();
             this.eventBus.fire(new GeyserPostInitializeEvent(this.extensionManager, this.eventBus));
         }
 
@@ -574,49 +629,25 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
         return session.transfer(address, port);
     }
 
-    /**
-     * Creates the NetherNet manager and starts its server, which takes the
-     * Bedrock address with ICE on the NetherNet UDP port and HTTP signaling
-     * on its TCP port. Any failure here leaves Bedrock players no way in.
-     */
-    private void startNethernet() {
+    private void initializeNethernet() {
         GeyserLogger log = getLogger();
-        String address = config().bedrock().address();
-        int icePort = config().bedrock().icePort();
-        int signalingPort = config().bedrock().signalingPort();
-        // A string, as the locale message would group the digits of a number with commas. The "nxs" signaling mode
-        // takes no TCP port
-        String port = icePort == signalingPort || !config().bedrock().signaling().mode().builtin()
-                ? String.valueOf(icePort) : icePort + " (UDP), " + signalingPort + " (TCP)";
         try {
             NethernetIds ids = loadOrGenerateNethernetIds(log);
-            if (ids != null) {
-                this.nethernetManagerImpl = new NethernetManagerImpl(this,
-                        ids.connectionId(), ids.playfabCustomId(), ids.playfabDeviceId());
+            if (ids == null) {
+                return;
             }
+
+            var playerGroup = this.geyserServer.getInitializer().getEventLoopGroup();
+            this.nethernetManagerImpl = new NethernetManagerImpl(this, playerGroup,
+                    ids.connectionId(), ids.playfabCustomId(), ids.playfabDeviceId());
+            log.debug("[Nethernet] Transport initialized");
         } catch (Throwable t) {
-            log.severe("[Nethernet] Transport unavailable: " + t.getMessage(), t);
+            log.warning("[Nethernet] Transport unavailable: " + t.getMessage());
+            if (config().debugMode()) {
+                t.printStackTrace();
+            }
             this.nethernetManagerImpl = null;
         }
-
-        if (nethernetManagerImpl == null || !nethernetManagerImpl.start()) {
-            log.severe(GeyserLocale.getLocaleStringLog("geyser.core.fail", address, port)
-                    + ": NetherNet did not start, so no Bedrock player can join");
-            if (!"0.0.0.0".equals(address)) {
-                log.info(Component.text("Suggestion: try setting `address` under `bedrock` in the Geyser config back to 0.0.0.0", NamedTextColor.GREEN));
-                log.info(Component.text("Then, restart this server.", NamedTextColor.GREEN));
-            }
-            return;
-        }
-
-        InetSocketAddress ice = nethernetManagerImpl.iceAddress();
-        InetSocketAddress http = nethernetManagerImpl.httpSignalingAddress();
-        // The address stays out of the line for 0.0.0.0, as before: people
-        // seeing it tend to change it
-        String where = "0.0.0.0".equals(address) ? "" : address + ", ";
-        String ports = "UDP port " + (ice != null ? ice.getPort() : icePort) + " (ICE)"
-                + (http != null ? " and TCP port " + http.getPort() + " (HTTP signaling)" : ", without HTTP signaling");
-        log.info(brand("Started Geyser on " + where + ports));
     }
 
     private record NethernetIds(String connectionId, String playfabCustomId, String playfabDeviceId) {
@@ -715,6 +746,7 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
         runIfNonNull(metrics, MetricsBase::shutdown);
         runIfNonNull(scheduledThread, ScheduledExecutorService::shutdown);
         runIfNonNull(scoreboardUpdater, ScoreboardUpdater::shutdown);
+        runIfNonNull(geyserServer, RaknetServer::shutdown);
         SkinProvider.shutdown();
         runIfNonNull(skinUploader, FloodgateSkinUploader::close);
         runIfNonNull(newsHandler, NewsHandler::shutdown);
@@ -738,8 +770,6 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
         if (isEnabled) {
             this.disable();
         }
-
-        runIfNonNull(educationServices, EducationServices::shutdown);
 
         // Disable extensions, fire the shutdown event
         this.eventBus.fire(new GeyserShutdownEvent(this.extensionManager, this.eventBus));
@@ -859,32 +889,12 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
         return Integer.parseInt(BUILD_NUMBER);
     }
 
-    /**
-     * Returns null if the platform cannot run Geyser. The reason is logged.
-     */
-    public static @Nullable GeyserImpl load(GeyserBootstrap bootstrap) {
+    public static GeyserImpl load(GeyserBootstrap bootstrap) {
         if (instance == null) {
-            if (!hasNetty42()) {
-                bootstrap.getGeyserLogger().error(brand("Geyser requires Netty 4.2, which this server or proxy does not provide. "
-                    + "Update the server or proxy software (Minecraft servers provide Netty 4.2 since 1.21.11)."));
-                return null;
-            }
             return new GeyserImpl(bootstrap);
         }
 
         return instance;
-    }
-
-    /**
-     * Plugin platforms provide Netty themselves, and Geyser uses the Netty 4.2 IO handler API throughout.
-     */
-    private static boolean hasNetty42() {
-        try {
-            Class.forName("io.netty.channel.MultiThreadIoEventLoopGroup", false, GeyserImpl.class.getClassLoader());
-            return true;
-        } catch (ClassNotFoundException e) {
-            return false;
-        }
     }
 
     public static void start() {
@@ -1000,24 +1010,7 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
             metrics.addCustomChart(new SimplePie("defaultLocale", GeyserLocale::getDefaultLocale));
             metrics.addCustomChart(new SimplePie("version", () -> GeyserImpl.VERSION));
             metrics.addCustomChart(new SimplePie("javaHaProxyProtocol", () -> String.valueOf(config.advanced().java().useHaproxyProtocol())));
-            metrics.addCustomChart(new AdvancedPie("bedrockProxies", () -> {
-                // Every kind configured counts, so a server running several shows up under each
-                GeyserConfig.AdvancedBedrockConfig bedrock = config.advanced().bedrock();
-                Map<String, Integer> proxies = new HashMap<>();
-                if (!bedrock.haproxyProtocolWhitelistedIps().isEmpty()) {
-                    proxies.put("haproxy", 1);
-                }
-                if (!bedrock.signalingTrustedProxies().isEmpty()) {
-                    proxies.put("x-forwarded-for", 1);
-                }
-                if (!bedrock.webrtcProxyProtocolRelays().isEmpty()) {
-                    proxies.put("webrtc-relays", 1);
-                }
-                if (proxies.isEmpty()) {
-                    proxies.put("none", 1);
-                }
-                return proxies;
-            }));
+            metrics.addCustomChart(new SimplePie("bedrockHaProxyProtocol", () -> String.valueOf(config.advanced().bedrock().useHaproxyProtocol())));
             metrics.addCustomChart(new AdvancedPie("playerPlatform", () -> {
                 Map<String, Integer> valueMap = new HashMap<>();
                 for (GeyserSession session : sessionManager.getAllSessions()) {

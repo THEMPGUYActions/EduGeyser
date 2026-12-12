@@ -36,7 +36,7 @@ import org.gradle.api.tasks.TaskAction
 import org.gradle.kotlin.dsl.named
 import org.gradle.kotlin.dsl.the
 import java.io.File
-import java.net.URI
+import java.net.URL
 
 fun Project.relocate(pattern: String) {
     tasks.named<ShadowJar>("shadowJar") {
@@ -105,7 +105,7 @@ open class DownloadFilesTask : DefaultTask() {
                 outputFile.parentFile.mkdirs()
             }
 
-            URI(fileUrl).toURL().openStream().use { input ->
+            URL(fileUrl).openStream().use { input ->
                 outputFile.outputStream().use { output ->
                     input.copyTo(output)
                 }
@@ -143,6 +143,9 @@ private fun calcExclusion(section: String, bit: Int, excludedOn: Int): String =
 
 fun projectVersion(project: Project): String =
     project.version.toString().replace("SNAPSHOT", "b" + buildNumber())
+
+fun versionName(project: Project): String =
+    "Geyser-" + project.name.replaceFirstChar { it.uppercase() } + "-" + projectVersion(project)
 
 fun buildNumber(): Int =
     (System.getenv("BUILD_NUMBER"))?.let { Integer.parseInt(it) } ?: -1
