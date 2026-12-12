@@ -54,6 +54,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import static org.incendo.cloud.parser.standard.StringParser.greedyStringParser;
+import static org.incendo.cloud.parser.standard.StringParser.stringParser;
 
 /**
  * {@code geyser nethernet}: what NetherNet's signaling does, from the console only, as upstream Geyser's command.
@@ -81,11 +82,15 @@ public class NetherNetCommand extends GeyserCommand {
         manager.command(baseBuilder(manager).literal("action").handler(this::action));
         manager.command(baseBuilder(manager).literal("diagnostics").handler(this::diagnostics));
         manager.command(baseBuilder(manager).literal("advertised").handler(this::advertised));
+        manager.command(baseBuilder(manager)
+            .literal("stats")
+            .optional(PLAYER, stringParser())
+            .handler(this::stats));
     }
 
     @Override
     public void execute(CommandContext<GeyserCommandSource> context) {
-        context.sender().sendMessage("Usage: " + rootCommand() + " " + name() + " <status | action | diagnostics | advertised>");
+        context.sender().sendMessage("Usage: " + rootCommand() + " " + name() + " <status | action | diagnostics | advertised | stats>");
     }
 
     /**
