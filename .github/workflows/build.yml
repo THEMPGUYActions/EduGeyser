@@ -1,9 +1,7 @@
 name: Build
 
-# Builds and tests every push and pull request. When a release is requested, release.yml drafts
-# it from the jars of a successful master build. Run it by hand for a commit that has none, such
-# as one whose push only changed the files listed below, or one whose jars have expired.
 on:
+  workflow_dispatch:
   push:
     branches-ignore:
       - 'gh-readonly-queue/**'
@@ -17,49 +15,29 @@ on:
       - '.github/workflows/pull-request.yml'
       - '.idea/copyright/*.xml'
       - '.gitignore'
-      - '.idea/**'
-      - 'AGENTS.md'
       - 'CONTRIBUTING.md'
       - 'LICENSE'
+      - 'Jenkinsfile '
       - 'README.md'
-      - 'jitpack.yml'
-      - '.forgejo/**'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/scripts/**'
-      - '.github/workflows/release.yml'
-      - '.github/workflows/publish-release.yml'
-  pull_request:
-    paths-ignore: *unbuilt
-  workflow_dispatch:
-
-permissions:
-  contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  group: ci-${{ github.ref }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Get Release Info
+        id: release-info
+        uses: GeyserMC/actions/previous-release@master
         with:
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Setup Java
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        with:
-          distribution: temurin
-          # 25 for the core tests on the Java version EduGeyser targets; 27, the last, runs Gradle
-          java-version: |
-            25
-            27
+          appID: ${{ secrets.RELEASE_APP_ID }}
+          appPrivateKey: ${{ secrets.RELEASE_APP_PK }}
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: GeyserMC/actions/setup-gradle-composite@master
+        with:
+          setup-java_java-version: 27
 
       - name: Build Geyser
         run: ./gradlew build
@@ -79,21 +57,71 @@ jobs:
             bootstrap/velocity/build/libs/Geyser-Velocity.jar
             bootstrap/viaproxy/build/libs/Geyser-ViaProxy.jar
 
-      - name: Collect Jars
+      - name: Publish to Maven Repository
+        if: ${{ success() && github.repository == 'GeyserMC/Geyser' && (github.ref_name == 'master' || startsWith(github.ref_name, 'api/') || startsWith(github.ref_name, 'feature/')) }}
+        run: ./gradlew publish
+        env:
+          BUILD_NUMBER: ${{ steps.release-info.outputs.curentRelease }}
+          ORG_GRADLE_PROJECT_geysermcUsername: ${{ vars.DEPLOY_USER }}
+          ORG_GRADLE_PROJECT_geysermcPassword: ${{ secrets.DEPLOY_PASS }}
+        
+      - name: Get Version
+        if: ${{ (success() || failure()) && github.repository == 'GeyserMC/Geyser' }}
+        id: get-version
         run: |
-          mkdir dist
-          cp bootstrap/bungeecord/build/libs/EduGeyser-BungeeCord.jar \
-            bootstrap/mod/fabric/build/libs/EduGeyser-Fabric.jar \
-            bootstrap/mod/neoforge/build/libs/EduGeyser-NeoForge.jar \
-            bootstrap/spigot/build/libs/EduGeyser-Spigot.jar \
-            bootstrap/standalone/build/libs/EduGeyser-Standalone.jar \
-            bootstrap/velocity/build/libs/EduGeyser-Velocity.jar \
-            bootstrap/viaproxy/build/libs/EduGeyser-ViaProxy.jar \
-            dist/
+          version=$(cat gradle.properties | grep -o "version=[0-9\\.]*" | cut -d"=" -f2)
+          echo "VERSION=${version}" >> $GITHUB_OUTPUT
 
-      - name: Upload Jars
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Get Release Metadata
+        if: ${{ (success() || failure()) && github.repository == 'GeyserMC/Geyser' }}
+        uses: GeyserMC/actions/release@master
+        id: metadata
         with:
-          name: EduGeyser
-          path: dist/*.jar
-          if-no-files-found: error
+          appID: ${{ secrets.RELEASE_APP_ID }}
+          appPrivateKey: ${{ secrets.RELEASE_APP_PK }}
+          files: |
+            bungeecord:bootstrap/bungeecord/build/libs/Geyser-BungeeCord.jar
+            fabric:bootstrap/mod/fabric/build/libs/Geyser-Fabric.jar
+            neoforge:bootstrap/mod/neoforge/build/libs/Geyser-NeoForge.jar
+            spigot:bootstrap/spigot/build/libs/Geyser-Spigot.jar
+            standalone:bootstrap/standalone/build/libs/Geyser-Standalone.jar
+            velocity:bootstrap/velocity/build/libs/Geyser-Velocity.jar
+            viaproxy:bootstrap/viaproxy/build/libs/Geyser-ViaProxy.jar
+          releaseEnabled: false
+          saveMetadata: true
+          releaseProject: 'geyser'
+          releaseVersion: ${{ steps.get-version.outputs.VERSION }}
+
+      - name: Publish to Downloads API
+        if: ${{ success() && github.repository == 'GeyserMC/Geyser' && github.ref_name == 'master' }}
+        uses: GeyserMC/actions/upload-release@master
+        with:
+          username: ${{ vars.DOWNLOADS_USERNAME }}
+          privateKey: ${{ secrets.DOWNLOADS_PRIVATE_KEY }}
+          host: ${{ secrets.DOWNLOADS_SERVER_IP }}
+          files: |
+            bootstrap/bungeecord/build/libs/Geyser-BungeeCord.jar
+            bootstrap/mod/fabric/build/libs/Geyser-Fabric.jar
+            bootstrap/mod/neoforge/build/libs/Geyser-NeoForge.jar
+            bootstrap/spigot/build/libs/Geyser-Spigot.jar
+            bootstrap/standalone/build/libs/Geyser-Standalone.jar
+            bootstrap/velocity/build/libs/Geyser-Velocity.jar
+            bootstrap/viaproxy/build/libs/Geyser-ViaProxy.jar
+          changelog: ${{ steps.metadata.outputs.body }}
+
+      - name: Publish to Modrinth
+        if: ${{ success() && github.repository == 'GeyserMC/Geyser' && github.ref_name == 'master' }}
+        env:
+          CHANGELOG: ${{ steps.metadata.outputs.body }}
+          BUILD_NUMBER: ${{ steps.release-info.outputs.curentRelease }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: ./gradlew modrinth
+
+      - name: Notify Discord
+        if: ${{ (success() || failure()) && github.repository == 'GeyserMC/Geyser' }}
+        uses: GeyserMC/actions/notify-discord@master
+        with:
+          discordWebhook: ${{ secrets.DISCORD_WEBHOOK }}
+          status: ${{ job.status }}
+          body: ${{ steps.metadata.outputs.body }}
+          includeDownloads: ${{ github.ref_name == 'master' }}
