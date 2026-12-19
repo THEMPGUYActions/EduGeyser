@@ -27,7 +27,7 @@ package org.geysermc.geyser.dump;
 
 import com.google.common.hash.Hashing;
 import com.google.common.io.ByteSource;
-import com.google.common.io.Files;
+import com.google.common.io.MoreFiles;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
@@ -35,6 +35,9 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import com.google.gson.annotations.SerializedName;
+import io.github.sendablemetatype.netty.channel.nethernet.engine.IceEndpoint;
+import io.github.sendablemetatype.netty.channel.nethernet.nxs.ProviderClient;
+import io.github.sendablemetatype.netty.channel.nethernet.nxs.transport.AddressFamily;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import lombok.Getter;
@@ -45,7 +48,11 @@ import org.geysermc.geyser.api.GeyserApi;
 import org.geysermc.geyser.api.entity.custom.CustomEntityDefinition;
 import org.geysermc.geyser.api.extension.Extension;
 import org.geysermc.geyser.api.util.MinecraftVersion;
+import org.geysermc.geyser.network.ConnectionRequests;
 import org.geysermc.geyser.network.bedrock.GameProtocol;
+import org.geysermc.geyser.network.nethernet.NetherNetNxs;
+import org.geysermc.geyser.network.nethernet.NetherNetServer;
+import org.geysermc.geyser.network.nethernet.NethernetManagerImpl;
 import org.geysermc.geyser.pack.ResourcePackHolder;
 import org.geysermc.geyser.registry.BlockRegistries;
 import org.geysermc.geyser.registry.Registries;
@@ -66,12 +73,20 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
 
 @Getter
@@ -83,6 +98,8 @@ public class DumpInfo {
     private final String cpuName;
     private final Locale systemLocale;
     private final String systemEncoding;
+    private final String systemTime;
+    private final String systemTimeZone;
     private final GitInfo gitInfo;
     private Object config;
     private final Object2IntMap<DeviceOs> userPlatforms;
@@ -95,6 +112,7 @@ public class DumpInfo {
     private final List<ExtensionInfo> extensionInfo;
     private final List<PackInfo> packInfo;
     private final MappingInfo mappingInfo;
+    private final @Nullable NetherNetInfo netherNetInfo;
 
     public DumpInfo(GeyserImpl geyser, boolean addLog) {
         this.versionInfo = new VersionInfo();
@@ -103,6 +121,8 @@ public class DumpInfo {
         this.cpuName = CpuUtils.tryGetProcessorName();
         this.systemLocale = Locale.getDefault();
         this.systemEncoding = Charset.defaultCharset().displayName();
+        this.systemTime = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS));
+        this.systemTimeZone = ZoneId.systemDefault().getId();
 
         this.gitInfo = new GitInfo(GeyserImpl.BUILD_NUMBER, GeyserImpl.COMMIT.substring(0, 7), GeyserImpl.COMMIT, GeyserImpl.BRANCH, GeyserImpl.REPOSITORY);
 
@@ -122,7 +142,7 @@ public class DumpInfo {
         try {
             // https://stackoverflow.com/questions/320542/how-to-get-the-path-of-a-running-jar-file
             File file = new File(DumpInfo.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            ByteSource byteSource = Files.asByteSource(file);
+            ByteSource byteSource = MoreFiles.asByteSource(file.toPath());
             //noinspection UnstableApiUsage
             sha256Hash = byteSource.hash(Hashing.sha256()).toString();
         } catch (Exception e) {
@@ -144,11 +164,7 @@ public class DumpInfo {
             userPlatforms.put(device, userPlatforms.getOrDefault(device, 0) + 1);
         }
 
-        if (geyser.getGeyserServer() != null) {
-            this.connectionAttempts = geyser.getGeyserServer().getConnectionAttempts();
-        } else {
-            this.connectionAttempts = 0; // Fallback if Geyser failed to fully startup
-        }
+        this.connectionAttempts = ConnectionRequests.attempts();
 
         this.bootstrapInfo = geyser.getBootstrap().getDumpInfo();
 
@@ -167,6 +183,32 @@ public class DumpInfo {
             Registries.ITEMS.forVersion(GameProtocol.DEFAULT_BEDROCK_PROTOCOL).getCustomIdMappings().size(),
             Registries.BEDROCK_ENTITY_DEFINITIONS.get().values().stream().filter(def -> def instanceof CustomEntityDefinition).toArray().length
         );
+
+        if (geyser.nethernetManager() instanceof NethernetManagerImpl manager) {
+            // Read once: a shutdown can clear it in between
+            NetherNetNxs nxs = manager.nxs();
+            this.netherNetInfo = NetherNetInfo.of(manager.announced(), manager.httpSignalingAddress(),
+                iceSockets(manager), nxs == null ? null : nxs.published());
+        } else {
+            this.netherNetInfo = null;
+        }
+    }
+
+    /**
+     * Waits for the engine's answer, at most two seconds: the dump command builds and uploads the dump on the
+     * calling thread anyway.
+     *
+     * @return what the ICE port holds, or null when the engine did not answer, which leaves it out of the dump
+     */
+    private static IceEndpoint.@Nullable Sockets iceSockets(NethernetManagerImpl manager) {
+        try {
+            return manager.iceSockets().get();
+        } catch (ExecutionException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
     }
 
     private JsonElement toGson(ConfigurationNode node) {
@@ -218,11 +260,61 @@ public class DumpInfo {
             this.javaVersion = ManagementFactory.getRuntimeMXBean().getVmVersion(); // Gives a little more to the version we can use over the system property
             // Usually gives Java architecture but still may be helpful.
             this.architecture = System.getProperty("os.arch");
-            this.operatingSystem = System.getProperty("os.name");
+            this.operatingSystem = resolveOperatingSystemName();
             this.operatingSystemVersion = System.getProperty("os.version");
 
             this.network = new NetworkInfo();
             this.mcInfo = new MCInfo();
+        }
+
+        /**
+         * On Linux, includes the distro name and version (e.g. "Linux (Ubuntu 24.04)").
+         */
+        private static String resolveOperatingSystemName() {
+            String osName = System.getProperty("os.name");
+            if (osName == null || !osName.toLowerCase().contains("linux")) {
+                return osName;
+            }
+
+            for (String path : new String[]{"/etc/os-release", "/usr/lib/os-release"}) {
+                File file = new File(path);
+                if (!file.canRead()) {
+                    continue;
+                }
+                try {
+                    String name = null;
+                    String versionId = null;
+                    String prettyName = null;
+                    for (String line : Files.readAllLines(file.toPath())) {
+                        int split = line.indexOf('=');
+                        if (split < 0) {
+                            continue;
+                        }
+                        String key = line.substring(0, split).trim();
+                        String value = line.substring(split + 1).trim();
+                        if (value.length() >= 2 && (value.startsWith("\"") && value.endsWith("\"")
+                                || value.startsWith("'") && value.endsWith("'"))) {
+                            value = value.substring(1, value.length() - 1);
+                        }
+                        switch (key) {
+                            case "NAME" -> name = value;
+                            case "VERSION_ID" -> versionId = value;
+                            case "PRETTY_NAME" -> prettyName = value;
+                            default -> { }
+                        }
+                    }
+                    if (name != null && !name.isEmpty()) {
+                        String distro = versionId != null && !versionId.isEmpty() ? name + " " + versionId : name;
+                        return "Linux (" + distro + ")";
+                    }
+                    if (prettyName != null && !prettyName.isEmpty()) {
+                        return "Linux (" + prettyName + ")";
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    // Fall back to the generic name
+                }
+            }
+            return osName;
         }
     }
 
@@ -258,7 +350,7 @@ public class DumpInfo {
             try {
                 String OS = System.getProperty("os.name").toLowerCase();
                 if (OS.contains("nix") || OS.contains("nux") || OS.indexOf("aix") > 0) {
-                    String output = new String(java.nio.file.Files.readAllBytes(Paths.get("/proc/1/cgroup")));
+                    String output = new String(Files.readAllBytes(Paths.get("/proc/1/cgroup")));
 
                     if (output.contains("docker")) {
                         return true;
@@ -296,7 +388,7 @@ public class DumpInfo {
                 Map<String, String> fields = new HashMap<>();
                 fields.put("content", FileUtils.readAllLines(geyser.getBootstrap().getLogsPath()).collect(Collectors.joining("\n")));
 
-                JsonObject logData = new JsonParser().parse(WebUtils.postForm("https://api.mclo.gs/1/log", fields)).getAsJsonObject();
+                JsonObject logData = JsonParser.parseString(WebUtils.postForm("https://api.mclo.gs/1/log", fields)).getAsJsonObject();
 
                 this.link = logData.get("url").getAsString();
             } catch (IOException ignored) { }
@@ -312,11 +404,30 @@ public class DumpInfo {
     }
 
     /**
-     * E.G. `-Xmx1024M` - all runtime JVM flags on this machine
+     * E.G. `-Xmx1024M` - all runtime JVM flags on this machine. The values of the system properties that carry
+     * addresses are censored like the addresses in the config.
      */
     public record FlagsInfo(List<String> flags) {
+        /** The system properties whose values are comma separated addresses or address-like entries. */
+        private static final Set<String> ADDRESS_PROPERTIES =
+            Set.of("geyserAdvertiseAddresses", "geyserStunServers", "geyserUdpAddress", "pluginUdpAddress");
+
+        public FlagsInfo {
+            flags = flags.stream().map(FlagsInfo::censor).toList();
+        }
+
         public FlagsInfo() {
             this(ManagementFactory.getRuntimeMXBean().getInputArguments());
+        }
+
+        private static String censor(String flag) {
+            int equals = flag.indexOf('=');
+            if (!flag.startsWith("-D") || equals < 0 || !ADDRESS_PROPERTIES.contains(flag.substring(2, equals))) {
+                return flag;
+            }
+            return flag.substring(0, equals + 1) + Arrays.stream(flag.substring(equals + 1).split(",", -1))
+                .map(entry -> AsteriskSerializer.censor(entry.strip()))
+                .collect(Collectors.joining(","));
         }
     }
 
@@ -337,5 +448,82 @@ public class DumpInfo {
     }
 
     public record MappingInfo(int customBlocks, int customSkulls, int customItems, int customEntities) {
+    }
+
+    /**
+     * The ports NetherNet listens on and what its answers announce about this server, see
+     * {@link NetherNetServer#announced()}. Addresses are censored like the configured ones unless the dump is full.
+     *
+     * @param icePort       the UDP port NetherNet takes every player's traffic on
+     * @param signalingPort the TCP port HTTP signaling listens on, or null when it is not running
+     * @param advertised    the advertised addresses. When empty, answers carry this machine's own
+     *                      addresses, the address an HTTP join's Host header names, and {@code discovered}
+     * @param stunDiscovery whether STUN discovery runs
+     * @param discovered    the public addresses STUN discovery currently finds
+     * @param iceSockets    the local addresses the ICE port is open on and those it could not be opened on, or null
+     *                      when the engine did not answer
+     * @param nxs           what the signaling service hands joining players, or null when NXS is not running
+     */
+    public record NetherNetInfo(int icePort, @Nullable Integer signalingPort, List<String> advertised,
+                                boolean stunDiscovery, List<String> discovered, @Nullable IceSockets iceSockets,
+                                @Nullable Nxs nxs) {
+        static @Nullable NetherNetInfo of(NetherNetServer.@Nullable Announced announced,
+                                          @Nullable InetSocketAddress httpSignaling,
+                                          IceEndpoint.@Nullable Sockets iceSockets,
+                                          NetherNetNxs.@Nullable Published nxs) {
+            return announced == null ? null : new NetherNetInfo(announced.icePort(),
+                httpSignaling == null ? null : httpSignaling.getPort(), censor(announced.advertised()),
+                announced.stunDiscovery(), censor(announced.discovered()),
+                iceSockets == null ? null : IceSockets.of(iceSockets), nxs == null ? null : Nxs.of(nxs));
+        }
+
+        private static List<String> censor(List<InetSocketAddress> addresses) {
+            return addresses.stream().map(AsteriskSerializer::censor).toList();
+        }
+
+        /**
+         * The ICE port's sockets. The port opens on a local address when the first player's connection, or STUN
+         * discovery, uses it, so an address shows up once something used it. The addresses are this machine's own and
+         * are censored like the others: private and loopback addresses stay readable, the rest only in a full dump.
+         * The reasons name no address.
+         *
+         * @param bound  the local addresses the port is open on
+         * @param failed the local addresses it could not be opened on, with the system's reason for the latest attempt
+         */
+        public record IceSockets(List<String> bound, List<Failure> failed) {
+            static IceSockets of(IceEndpoint.Sockets sockets) {
+                return new IceSockets(censor(sockets.bound()), sockets.failed().stream()
+                    .map(failure -> new Failure(AsteriskSerializer.censor(failure.address()), failure.reason()))
+                    .toList());
+            }
+
+            /**
+             * @param address the local address, censored like the others
+             * @param reason  why the system refused it, such as "Address already in use"
+             */
+            public record Failure(String address, String reason) {
+            }
+        }
+
+        /**
+         * NXS as upstream Geyser's dumps show it. Its instance ID is not secret and stays readable: support looks the
+         * server up by it, and registration logs it.
+         *
+         * @param confirmed         whether the service has confirmed {@code addresses}
+         * @param instanceId        the ID the service knows this server by, null until registered
+         * @param clockOffsetMillis the service's clock minus this machine's, which refuses requests when too far off
+         * @param addresses         the addresses the service hands players, censored like the others
+         * @param assistedFamilies  the address families the service assists joins over, 4 and 6
+         */
+        public record Nxs(boolean confirmed, @Nullable String instanceId, long clockOffsetMillis, List<String> addresses,
+                          List<Integer> assistedFamilies) {
+            static Nxs of(NetherNetNxs.Published published) {
+                ProviderClient.PublishedEndpoints endpoints = published.endpoints();
+                return new Nxs(endpoints != null, published.instanceId(), published.clockOffsetMillis(),
+                    endpoints == null ? List.of() : censor(endpoints.endpoints()),
+                    endpoints == null ? List.of() : endpoints.assistedFamilies().stream()
+                        .map(AddressFamily::number).sorted().toList());
+            }
+        }
     }
 }

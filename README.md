@@ -1,58 +1,54 @@
-<img src="https://edugeyser.org/img/site/geyser.png" alt="EduGeyser" width="480"/>
+<img src="https://edugeyser.org/img/site/geyser.webp" alt="EduGeyser" width="480"/>
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 # EduGeyser
 
-EduGeyser is a fork of [Geyser](https://github.com/GeyserMC/Geyser) that lets Minecraft: Education Edition players join Minecraft: Java Edition servers. Bedrock Edition players can join the same server at the same time.
+EduGeyser is a fork of [Geyser](https://github.com/GeyserMC/Geyser) that lets Minecraft Education players join Minecraft: Java Edition servers. Bedrock Edition players can join the same server at the same time.
+
+> [!WARNING]
+> EduGeyser is an independent fork of Geyser. It isn't made by GeyserMC and isn't affiliated with GeyserMC or Microsoft. Please don't ask GeyserMC for help with EduGeyser, because they can't help you. Ask on the [EduGeyser Discord](https://edugeyser.org/discord) instead.
 
 Website and documentation: [edugeyser.org](https://edugeyser.org)
 
 ## Features
 
-- Education Edition players from any school or tenant can join. The server needs no per-tenant configuration.
-- Player identity is verified through Microsoft Education Services.
-- Three ways for Education players to connect, provided by the [bundled education extension](#bundled-education-extension): connection ID, join codes, and the Education Edition server list. An optional tenant whitelist restricts which organizations may join.
-- Full [NetherNet](#nethernet) support next to RakNet, on every platform.
-- Bedrock players can join from their Xbox friends list through the [MCXboxBroadcast](https://github.com/EduGeyser/MCXboxBroadcast) extension, which advertises the server's NetherNet endpoint.
-- Education player skins are shown to Java players through the [EduGeyser Signing Relay](https://github.com/EduGeyser/EduGeyser-Signing-Relay).
-- [EduFloodgate](https://github.com/EduGeyser/EduFloodgate) gives Education players a Java identity on online-mode servers. [EduFloodgate-Modded](https://github.com/EduGeyser/EduFloodgate-Modded) covers Fabric and NeoForge servers.
-- The UUID format for Education players is set in `uuid/scheme.yml`, which exists in the Geyser config folder and in the data folder of every EduFloodgate instance. The setting must be the same everywhere, or a player gets different UUIDs on different servers. `modern`, the default, derives the UUID from the identity verified by Microsoft. `legacy` derives it from the tenant and username only; it is insecure and should only be used if you have a specific reason to.
+- Minecraft Education players from any organization can join with no per-tenant configuration, verified through Microsoft Education Services.
+- Three [ways for Education players to connect](#education-connection-methods) (connection ID, join codes, and the Education server list), plus an optional tenant whitelist.
+- Bedrock players can join from their Xbox friends list through the [MCXboxBroadcast](https://github.com/EduGeyser/MCXboxBroadcast) extension ([docs](https://edugeyser.org/wiki/other/mcxboxbroadcast)).
+- Education player skins are shown to Java players through the [EduGeyser Signing Relay](https://github.com/EduGeyser/EduGeyser-Signing-Relay) ([docs](https://edugeyser.org/wiki/other/signing-relay)).
+- [EduFloodgate](https://github.com/EduGeyser/EduFloodgate) gives Education players a Java identity on online-mode servers, and [EduFloodgate-Modded](https://github.com/EduGeyser/EduFloodgate-Modded) covers Fabric and NeoForge. See [Education Players](https://edugeyser.org/wiki/floodgate/education) for usernames and UUIDs.
 
-## NetherNet
+## Ports and Signaling
 
-NetherNet is Microsoft's successor to RakNet. It is the main transport of Education Edition, and Bedrock Edition has started using it for standard connections as well, so it is not an Education-only feature. EduGeyser supports NetherNet next to RakNet on every platform.
+Open and forward the Bedrock port (19132 by default) on both TCP and UDP. TCP carries HTTP signaling for direct connections and the Education server list, while UDP carries the game traffic. See [Port Forwarding](https://edugeyser.org/wiki/geyser/port-forwarding) for port setup.
 
-Connection ID, join code, and Xbox friends list joins run over Microsoft's signaling service and therefore always use NetherNet.
+For direct connections, EduGeyser serves HTTPS signaling automatically by obtaining a Let's Encrypt certificate for the server's IP (or using a certificate you provide). Without a valid certificate, players connect over plain HTTP signaling and see a trust prompt on their first join. See [HTTPS for NetherNet](https://edugeyser.org/wiki/geyser/nethernet-https) for certificate setup and signaling details.
 
-A server list entry only advertises an IP and port, which is the same as typing them into Bedrock's server list. For such direct connections the client tries three modes in order, and EduGeyser supports all three:
+External NXS signaling (`nxs` or `hybrid` mode) is also supported, but the default service doesn't accept Education players. A server for Education players should stay on `builtin` or `hybrid` if they join directly or from the Education server list. Behind a proxy or relay, EduGeyser can also read real client addresses from PROXY protocol or `X-Forwarded-For` headers.
 
-1. **NetherNet with HTTPS signaling.** EduGeyser obtains a certificate for the server's IP from Let's Encrypt automatically. You can also place your own `cert.pem` and `key.pem` in the `nethernet` folder next to the Geyser config; EduGeyser checks that they are valid.
-2. **NetherNet with HTTP signaling**, used when no valid certificate is available or the client rejects the HTTPS connection. The server proves its identity with the key in `nethernet/identity-key.pem`. The client shows a trust prompt on the first connection and again whenever that key changes.
-3. **RakNet**, if both NetherNet modes fail.
+## Education Connection Methods
 
-## Bundled Education Extension
+EduGeyser includes built-in connection methods for Education players:
 
-The [Geyser Education Extension](https://github.com/EduGeyser/Geyser-Education-Extension) is embedded in EduGeyser itself, so there is nothing to download or install. On startup EduGeyser places the bundled copy into its extensions folder, replacing any older copy, so the extension always matches the EduGeyser build. It provides the Education-specific connection methods and their commands under `/edu`:
+- **Connection ID**: a stable ID printed on startup that works across all tenants and needs no account.
+- **Join codes**: per-tenant codes and share links created with `/edu joincode add` using any M365 Education account.
+- **Server list**: lists the server in Minecraft Education's server browser. Requires Global Admin access to an M365 Education tenant.
+- **Tenant whitelist**: optionally restricts which organizations may join. Off by default.
 
-- **Connection ID**: a stable ID that players enter in Education Edition's join dialog. It works across all tenants and needs no account. EduGeyser prints it to the console on every startup.
-- **Join codes**: codes or share links, each tied to one M365 Education tenant. Run `/edu joincode add` and sign in with an M365 Education account to create one.
-- **Server list**: the server appears in Education Edition's own server browser. This requires Global Admin access to an M365 Education tenant.
-- **Tenant whitelist**: optionally restricts which organizations may join. It is off by default.
-
-The [Connection Methods](https://edugeyser.org/wiki/geyser/education/connection-methods) page on the website documents all of them.
+See [Connection Methods](https://edugeyser.org/wiki/geyser/connection-methods) on the website for setup, commands, and file locations.
 
 ## Supported Versions
 
 | Edition   | Supported Versions                                                                                                                     |
 |-----------|----------------------------------------------------------------------------------------------------------------------------------------|
-| Education | 26.30 Preview, 26.32                                                                                                                   |
-| Bedrock   | 26.30, 26.31, 26.32, 26.33, 26.34, 26.40, 26.41, 26.42, 26.43, 26.44, 26.45, 26.50, 26.51, 26.52                                        |
+| Education | 26.30 Preview, 26.32, 26.33, 26.33 Preview, 26.34                                                                                      |
+| Bedrock   | 26.30, 26.31, 26.32, 26.33, 26.34, 26.40, 26.41, 26.42, 26.43, 26.44, 26.45, 26.50, 26.51, 26.52, 26.60, 26.61, 26.62, 26.63, 26.64, 26.65, 26.66, 26.70, 26.71 |
 | Java      | 26.3 (For older versions, [see this guide](https://edugeyser.org/wiki/geyser/supported-versions/))                                     |
 
 ## Platforms
 
-EduGeyser builds for Standalone, Velocity, BungeeCord, Spigot, ViaProxy, Fabric, and NeoForge. NetherNet is available on all of them.
+EduGeyser builds for Standalone, Velocity, BungeeCord, Spigot, ViaProxy, Fabric, and NeoForge.
 
 ## Downloads
 
@@ -60,10 +56,12 @@ Get the latest jars from the [download page](https://edugeyser.org/download) or 
 
 ## Setting Up
 
-- [Education Setup](https://edugeyser.org/wiki/geyser/education/setup)
-- [Connection Methods](https://edugeyser.org/wiki/geyser/education/connection-methods)
-- [EduFloodgate](https://edugeyser.org/wiki/geyser/education/edufloodgate)
-- [Troubleshooting and FAQ](https://edugeyser.org/wiki/geyser/education/troubleshooting)
+- [Setup](https://edugeyser.org/wiki/geyser/setup)
+- [Connection Methods](https://edugeyser.org/wiki/geyser/connection-methods)
+- [Port Forwarding](https://edugeyser.org/wiki/geyser/port-forwarding)
+- [HTTPS for NetherNet](https://edugeyser.org/wiki/geyser/nethernet-https)
+- [EduFloodgate](https://edugeyser.org/wiki/floodgate/education)
+- [Common Issues](https://edugeyser.org/wiki/geyser/common-issues) and [FAQ](https://edugeyser.org/wiki/geyser/faq)
 
 The rest of the [wiki](https://edugeyser.org/wiki/) covers the Geyser features EduGeyser shares with upstream.
 
@@ -76,32 +74,27 @@ The rest of the [wiki](https://edugeyser.org/wiki/) covers the Geyser features E
 
 | Repository | Purpose |
 |------------|---------|
-| [EduFloodgate](https://github.com/EduGeyser/EduFloodgate) | Floodgate fork for Education Edition support |
+| [EduFloodgate](https://github.com/EduGeyser/EduFloodgate) | Floodgate fork for Minecraft Education support |
 | [EduFloodgate-Modded](https://github.com/EduGeyser/EduFloodgate-Modded) | EduFloodgate for Fabric and NeoForge |
-| [Geyser-Education-Extension](https://github.com/EduGeyser/Geyser-Education-Extension) | The education extension bundled in EduGeyser: connection IDs, join codes, server list, tenant whitelist |
 | [MCXboxBroadcast](https://github.com/EduGeyser/MCXboxBroadcast) | Xbox friends list broadcasting |
 | [EduGeyser-Signing-Relay](https://github.com/EduGeyser/EduGeyser-Signing-Relay) | Skin signing service for Education player skins |
 | [NetworkM](https://github.com/EduGeyser/NetworkM) | RakNet and NetherNet transports |
 | [webrtc-java](https://github.com/EduGeyser/webrtc-java) | WebRTC binding used by the NetherNet transport |
-| [education-edition-support](https://github.com/EduGeyser/education-edition-support) | Bedrock protocol library with the Education Edition codecs |
+| [education-edition-support](https://github.com/EduGeyser/education-edition-support) | Bedrock protocol library with the Minecraft Education codecs |
 | [EduGeyserWebsite](https://github.com/EduGeyser/EduGeyserWebsite) | Source of edugeyser.org |
-| [EduGeyser-Docs](https://codeberg.org/SendableMetatype/EduGeyser-Docs) | Early documentation of Education Edition systems, written while developing EduGeyser. Out of date and does not cover recent changes, but may be updated soon |
+| [EduGeyser-Docs](https://codeberg.org/SendableMetatype/EduGeyser-Docs) | Early documentation of Minecraft Education systems, written while developing EduGeyser. Out of date and doesn't cover recent changes, but may be updated soon |
 
 ## Compiling
 
 1. Clone the repository.
 2. Run `git submodule update --init --recursive` in the repository root. This downloads the submodules the build needs.
-3. Build with JDK 27: `./gradlew build -PrequireBundledExtension` (on Windows `gradlew build -PrequireBundledExtension`).
+3. Build with JDK 27: `./gradlew build` (on Windows `gradlew build`).
 4. The jars are in `bootstrap/<platform>/build/libs/EduGeyser-<Platform>.jar`. The Fabric and NeoForge jars are in `bootstrap/mod/<platform>/build/libs/`.
-
-The education extension ships inside the jar: `bundled-extension/edu.jar` is embedded at build time and EduGeyser installs it into its extensions folder on startup. `-PrequireBundledExtension` fails the build if that jar is missing. Without the property the build still embeds the jar when it is present and only warns and continues when it is not.
-
-To get a build of EduGeyser that does not install and start the extension, for example because you only want the Bedrock improvements and the NetherNet support, delete `bundled-extension/edu.jar` and build without `-PrequireBundledExtension`.
 
 Two opt-in properties build against checkouts placed next to this one instead of the pinned versions:
 
-- `-PlocalNetworkM` uses the sibling NetworkM checkout for both the RakNet and NetherNet transports. `-PlocalRaknet` and `-PlocalNethernet` are aliases for it. Set `-PnetworkMDir=/path/to/NetworkM` to use another checkout.
-- `-PlocalProtocol` uses the sibling CloudburstProtocol checkout for the protocol modules.
+- `-PlocalNetworkM` uses the sibling NetworkM checkout for every NetworkM module the build resolves. Set `-PnetworkMDir=/path/to/NetworkM` to use another checkout.
+- `-PlocalProtocol` uses the sibling CloudburstProtocol checkout for the protocol modules. Set `-PprotocolDir=/path/to/CloudburstProtocol` to use another checkout.
 
 They can be combined. Without them, builds use the pinned versions.
 
@@ -125,7 +118,7 @@ Libraries used:
 
 Prior work:
 
-- [GeyserReversion](https://github.com/bundabrg/GeyserReversion) by [bundabrg](https://github.com/bundabrg), an earlier Geyser extension with Education Edition support
-- [mcedu-docs](https://github.com/josef240/mcedu-docs) by [josef240](https://github.com/josef240), documentation of Education Edition's inner workings
+- [GeyserReversion](https://github.com/bundabrg/GeyserReversion) by [bundabrg](https://github.com/bundabrg), an earlier Geyser extension with Minecraft Education support
+- [mcedu-docs](https://github.com/josef240/mcedu-docs) by [josef240](https://github.com/josef240), documentation of Minecraft Education's inner workings
 
 EduGeyser is licensed under the [MIT License](LICENSE).
