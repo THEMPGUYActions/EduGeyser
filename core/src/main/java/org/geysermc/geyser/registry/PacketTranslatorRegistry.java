@@ -41,7 +41,6 @@ import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.Clientbound
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundCustomChatCompletionsPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundDeleteChatPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundDelimiterPacket;
-import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundGameTestHighlightPosPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundRecipeBookSettingsPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundServerDataPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundTabListPacket;
@@ -71,6 +70,10 @@ import java.util.Set;
 
 public class PacketTranslatorRegistry<T> extends AbstractMappedRegistry<Class<? extends T>, PacketTranslator<? extends T>, IdentityHashMap<Class<? extends T>, PacketTranslator<? extends T>>> {
     private static final Set<Class<?>> IGNORED_PACKETS = Collections.newSetFromMap(new IdentityHashMap<>());
+    /**
+     * Failures logged in full per session
+     */
+    private static final int LOGGED_FAILURES_PER_SESSION = 5;
 
     static {
         //// Java clientbound
@@ -119,7 +122,6 @@ public class PacketTranslatorRegistry<T> extends AbstractMappedRegistry<Class<? 
         IGNORED_PACKETS.add(ClientboundResourcePackPopPacket.class);
         IGNORED_PACKETS.add(ClientboundChunksBiomesPacket.class); // ???
 
-        IGNORED_PACKETS.add(ClientboundGameTestHighlightPosPacket.class); // Maybe?
         IGNORED_PACKETS.add(ClientboundHurtAnimationPacket.class); // Maybe?
         IGNORED_PACKETS.add(ClientboundProjectilePowerPacket.class); // Maybe?
 
@@ -168,8 +170,10 @@ public class PacketTranslatorRegistry<T> extends AbstractMappedRegistry<Class<? 
         } catch (ErosionCancellationException ex) {
             GeyserImpl.getInstance().getLogger().debug("Caught ErosionCancellationException");
         } catch (Throwable ex) {
-            GeyserImpl.getInstance().getLogger().error(GeyserLocale.getLocaleStringLog("geyser.network.translator.packet.failed", packet.getClass().getSimpleName()), ex);
-            ex.printStackTrace();
+            String message = GeyserLocale.getLocaleStringLog("geyser.network.translator.packet.failed", packet.getClass().getSimpleName());
+            if (session.incrementTranslatorFailures() <= LOGGED_FAILURES_PER_SESSION || GeyserImpl.getInstance().config().debugMode()) {
+                GeyserImpl.getInstance().getLogger().error(message, ex);
+            }
         }
     }
 

@@ -25,66 +25,76 @@
 
 package org.geysermc.geyser.network.nethernet;
 
-import io.github.sendablemetatype.netty.channel.nethernet.codec.NetherNetFramingCodec;
+import io.github.sendablemetatype.netty.channel.nethernet.NetherNetChildChannel;
+import io.github.sendablemetatype.netty.channel.nethernet.nxs.admission.AdmissionPrincipal;
 import io.netty.channel.Channel;
-import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.channel.EventLoopGroup;
 import io.netty.channel.group.ChannelGroup;
-import org.cloudburstmc.protocol.bedrock.BedrockDisconnectReasons;
 import org.cloudburstmc.protocol.bedrock.BedrockPeer;
-import org.cloudburstmc.protocol.bedrock.BedrockServerSession;
 import org.cloudburstmc.protocol.bedrock.PacketDirection;
 import org.cloudburstmc.protocol.bedrock.data.PacketCompressionAlgorithm;
 import org.cloudburstmc.protocol.bedrock.netty.codec.compression.CompressionCodec;
 import org.cloudburstmc.protocol.bedrock.netty.codec.packet.BedrockPacketCodec;
 import org.cloudburstmc.protocol.bedrock.netty.codec.packet.BedrockPacketCodec_v3;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.network.GeyserServerInitializer;
-import org.geysermc.geyser.network.netty.BedrockEncryptionControl;
+import org.geysermc.geyser.network.bedrock.GameProtocol;
 
 /**
- * Channel initializer for incoming Nethernet (WebRTC) connections. Session
- * setup is shared with RakNet through GeyserServerInitializer, but NetherNet
- * is a first class transport here: no FrameIdCodec (the 0xFE byte is RakNet
- * framing; data channel payloads are bare batch bytes) and no RakMessage
- * wrapping. The pipeline is:
+ * Channel initializer for incoming Nethernet (WebRTC) connections, the only
+ * Bedrock transport. Data channel payloads are bare batch bytes, without the
+ * 0xFE frame ID the Protocol library's initializer expects. The channel
+ * itself splits and reassembles messages, so each read is one whole batch.
+ * The pipeline is:
  *
- * NetherNetFramingCodec (countdown fragmentation/reassembly)
+ * NetherNetBatchWrapperCodec (whole messages to batch wrappers)
  *   -> CompressionCodec (NOOP until NetworkSettings negotiates, rak v11 semantics)
  *     -> BedrockBatchDecoder/Encoder
  *       -> BedrockPacketCodec_v3
  *         -> NetherNetGeyserPeer -> GeyserSession
  *
- * Bedrock layer encryption stays disabled: DTLS already secures the
- * transport, and clients expect none on NetherNet.
+ * There is no Bedrock encryption layer: DTLS secures the transport.
  */
 public class NetherNetServerInitializer extends GeyserServerInitializer {
 
     private final ChannelGroup playerChannels;
     private final NetherNetConnectionGate connectionGate;
+    private final NetherNetJoinLog joinLog;
+    private final @Nullable GameOutcomeReporter gameOutcomes;
 
-    public NetherNetServerInitializer(GeyserImpl geyser, DefaultEventLoopGroup eventLoopGroup, ChannelGroup playerChannels) {
+    /**
+     * @param gameOutcomes reports what became of the players NXS admitted, or null when NXS does not run
+     */
+    public NetherNetServerInitializer(GeyserImpl geyser, EventLoopGroup eventLoopGroup, ChannelGroup playerChannels,
+                                      NetherNetJoinLog joinLog, @Nullable GameOutcomeReporter gameOutcomes) {
         super(geyser, eventLoopGroup);
         this.playerChannels = playerChannels;
         this.connectionGate = new NetherNetConnectionGate(geyser);
+        this.joinLog = joinLog;
+        this.gameOutcomes = gameOutcomes;
     }
 
     @Override
     protected void preInitChannel(Channel channel) {
-        // No super call: the parent adds the RakNet framing.
+        // No super call: the parent adds the 0xFE frame ID codec, which
+        // NetherNet does not use.
+
+        // Runs as the endpoint exposes the join, before ICE, so joins that
+        // never connect are logged too.
+        if (channel instanceof NetherNetChildChannel child) {
+            joinLog.joined(child);
+        }
 
         // Register for clean disconnect on a real teardown. The group removes
         // the channel automatically when it closes.
         playerChannels.add(channel);
-
-        // Disable Bedrock encryption - Nethernet uses DTLS for transport encryption
-        BedrockEncryptionControl.disableEncryption(channel);
 
         // Set packet direction for server-side codec
         channel.attr(PacketDirection.ATTRIBUTE).set(PacketDirection.CLIENT_BOUND);
 
         channel.pipeline()
                 .addLast(NetherNetConnectionGate.NAME, this.connectionGate)
-                .addLast(NetherNetFramingCodec.NAME, new NetherNetFramingCodec())
                 .addLast(NetherNetBatchWrapperCodec.NAME, NetherNetBatchWrapperCodec.INSTANCE)
                 .addLast(CompressionCodec.NAME, new CompressionCodec(
                         getCompression(PacketCompressionAlgorithm.ZLIB, 11, true), false));
@@ -96,21 +106,17 @@ public class NetherNetServerInitializer extends GeyserServerInitializer {
     }
 
     @Override
-    protected BedrockPeer createPeer(Channel channel) {
-        return new NetherNetGeyserPeer(channel, this::createSession);
+    protected void postInitChannel(Channel channel) throws Exception {
+        super.postInitChannel(channel);
+        // NXS marks the children it admitted before the endpoint exposes them
+        if (gameOutcomes != null && channel.attr(AdmissionPrincipal.KEY).get() != null) {
+            channel.pipeline().addBefore(BedrockPeer.NAME, GameOutcomeReporter.HANDLER_NAME,
+                    gameOutcomes.observer(GameProtocol.SUPPORTED_BEDROCK_PROTOCOLS::contains));
+        }
     }
 
     @Override
-    public BedrockServerSession createSession0(BedrockPeer peer, int subClientId) {
-        BedrockServerSession session = new BedrockServerSession(peer, subClientId);
-        // On RakNet the transport refines the session's disconnect reason
-        // (client quit becomes CLOSED, which Geyser renders as its closed by
-        // remote peer message). NetherNet reports no such granularity, so
-        // without this the default UNKNOWN surfaces as a raw disconnect.lost
-        // in logs. A transport level death here IS the peer going away, so
-        // CLOSED is the accurate default; kicks and errors pass their own
-        // reason explicitly and never read this.
-        session.setDisconnectReason(BedrockDisconnectReasons.CLOSED);
-        return session;
+    protected BedrockPeer createPeer(Channel channel) {
+        return new NetherNetGeyserPeer(channel, this::createSession);
     }
 }
