@@ -25,35 +25,64 @@
 
 package org.geysermc.geyser.network.nethernet;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.geysermc.geyser.GeyserLogger;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
+import java.io.InterruptedIOException;
+import java.math.BigDecimal;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Handles PlayFab authentication and MCToken acquisition.
  * The MCToken is required for Nethernet signaling WebSocket authentication.
  *
  * Auth chain: PlayFab LoginWithCustomID -> SessionTicket -> session/start -> MCToken
+ * <p>
+ * The Education client signs in the same way: anonymously, with a custom ID it keeps. Both
+ * requests follow those of an Education 26.33 client captured on 2026-11-20, with four differences:
+ * <ul>
+ *     <li>session/start names another application type than the client's.</li>
+ *     <li>No {@code Connection: Keep-Alive} header. Java's HTTP client does not let a caller set
+ *     it, and HTTP/1.1 keeps the connection open without it.</li>
+ *     <li>The PlayFab login is not signed. The client adds x-playfab-signature and
+ *     x-playfab-timestamp, made with a secret of its own account, and PlayFab accepts the login
+ *     without them.</li>
+ *     <li>session/start names the token type "PlayFab". The client names "Edu" and adds the token
+ *     its Education account got from Minecraft Education Services, which a server does not have;
+ *     the service refuses "Edu" without it.</li>
+ * </ul>
  */
 public class PlayFabTokenManager {
 
     private static final String PLAYFAB_BASE = "https://6955f.playfabapi.com";
     private static final String SESSION_START_URL = "https://authorization.franchise.minecraft-services.net/api/v1.0/session/start";
+    private static final String LOGIN_URL = PLAYFAB_BASE + "/Client/LoginWithCustomID";
     private static final String TITLE_ID = "6955F";
-    private static final int HTTP_TIMEOUT = 15000;
+    /** The client's HTTP library names itself so on every request. */
+    private static final String CLIENT_USER_AGENT = "libhttpclient/1.0.0.0";
+    private static final String GAME_VERSION = "1.21.133";
+    /** What one request may take, from connecting to the last byte of the answer. */
+    private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(15);
+    /** Built by {@link #http()}. */
+    private static @Nullable HttpClient http;
     /** Cached tokens within this margin of expiry are treated as expired. */
     private static final long TOKEN_EXPIRY_MARGIN_MILLIS = 10 * 60 * 1000;
 
@@ -93,6 +122,16 @@ public class PlayFabTokenManager {
         if (cached != null && tokenStillValid()) {
             return cached;
         }
+        return renew();
+    }
+
+    /**
+     * Performs the full auth chain whatever the cache holds. On failure the
+     * cached token stays, so a valid one keeps serving.
+     *
+     * @return the new MCToken authorization header, or null on failure
+     */
+    public @Nullable String renew() {
         try {
             loginToPlayFab();
             obtainMCToken();
@@ -158,27 +197,16 @@ public class PlayFabTokenManager {
     }
 
     private void loginToPlayFab() throws IOException {
-        JsonObject payload = new JsonObject();
-        payload.addProperty("CreateAccount", true);
-        payload.addProperty("CustomId", customId);
-        payload.add("EncryptedRequest", null);
-
-        JsonObject infoParams = new JsonObject();
-        infoParams.addProperty("GetCharacterInventories", false);
-        infoParams.addProperty("GetCharacterList", false);
-        infoParams.addProperty("GetPlayerProfile", true);
-        infoParams.addProperty("GetPlayerStatistics", false);
-        infoParams.addProperty("GetTitleData", false);
-        infoParams.addProperty("GetUserAccountInfo", true);
-        infoParams.addProperty("GetUserData", false);
-        infoParams.addProperty("GetUserInventory", false);
-        infoParams.addProperty("GetUserReadOnlyData", false);
-        infoParams.addProperty("GetUserVirtualCurrency", false);
-        payload.add("InfoRequestParameters", infoParams);
-        payload.add("PlayerSecret", null);
-        payload.addProperty("TitleId", TITLE_ID);
-
-        JsonObject response = postJson(PLAYFAB_BASE + "/Client/LoginWithCustomID", payload.toString(), null);
+        JsonObject response;
+        try {
+            response = postJson(LOGIN_URL, loginBody(customId, false), CLIENT_USER_AGENT);
+        } catch (HttpStatusException e) {
+            if (!e.isAccountNotFound()) {
+                throw e;
+            }
+            // PlayFab has no account for this custom ID: a new install, or the account is gone
+            response = postJson(LOGIN_URL, loginBody(customId, true), CLIENT_USER_AGENT);
+        }
 
         if (!response.has("data") || !response.getAsJsonObject("data").has("SessionTicket")) {
             throw new IOException("PlayFab login response missing SessionTicket");
@@ -188,17 +216,70 @@ public class PlayFabTokenManager {
         logger.debug("[Nethernet] PlayFab login successful");
     }
 
+    /**
+     * The login request as the client writes it, to the byte: its JSON library indents by three
+     * spaces, puts spaces around the colons and ends with a line feed. The captured client sent
+     * {@code CreateAccount} false for its existing account.
+     */
+    static String loginBody(String customId, boolean createAccount) {
+        return """
+            {
+               "CreateAccount" : %s,
+               "CustomId" : %s,
+               "InfoRequestParameters" : {
+                  "GetPlayerProfile" : true,
+                  "GetUserAccountInfo" : true
+               },
+               "TitleId" : "%s"
+            }
+            """.formatted(createAccount, new JsonPrimitive(customId), TITLE_ID);
+    }
+
     private void obtainMCToken() throws IOException {
         if (sessionTicket == null) {
             throw new IOException("No PlayFab session ticket available");
         }
 
+        JsonObject response = postJson(SESSION_START_URL, sessionStartBody(deviceId, sessionTicket), CLIENT_USER_AGENT);
+
+        // Read the whole answer before keeping any of it: a cached token must not end up with
+        // the expiry or pmid of another when the answer cannot be read
+        if (!(response.get("result") instanceof JsonObject result)
+                || !(result.get("authorizationHeader") instanceof JsonPrimitive header)
+                || !header.isString() || header.getAsString().isBlank()) {
+            throw new IOException("session/start response missing authorizationHeader");
+        }
+        String token = header.getAsString();
+        JsonElement validUntil = result.get("validUntil");
+        // A token without an expiry counts as expired; it must not inherit the previous token's
+        String expiry = validUntil == null || validUntil.isJsonNull() ? null : validUntil.getAsString();
+
+        this.mcToken = token;
+        this.mcTokenExpiry = expiry;
+        this.pmsgId = extractPmsgId(token);
+
+        logger.debug("[Nethernet] MCToken obtained");
+    }
+
+    /**
+     * The session/start request. The hardware values of the device block are the captured
+     * client's. The application type is
+     * Bedrock's, to stay clear of restrictions Microsoft's services apply to Education; it changed
+     * none of the measured results. The pmid, and with it the connection ID, does not depend on
+     * either (measured 2026-11-20).
+     */
+    static String sessionStartBody(String deviceId, String sessionTicket) {
+        JsonArray capabilities = new JsonArray();
+        capabilities.add("RayTracing");
+
         JsonObject device = new JsonObject();
         device.addProperty("applicationType", "MinecraftPE");
-        device.add("capabilities", null);
-        device.addProperty("gameVersion", "1.21.10");
+        device.add("capabilities", capabilities);
+        device.addProperty("gameVersion", GAME_VERSION);
+        device.addProperty("hardwareMemoryTier", 5);
         device.addProperty("id", deviceId);
-        device.addProperty("memory", "2147483647");
+        device.addProperty("isPreview", false);
+        device.addProperty("memory", "29687091200");
         device.addProperty("platform", "Win32");
         device.addProperty("playFabTitleId", TITLE_ID);
         device.addProperty("storePlatform", "uwp.store");
@@ -215,62 +296,85 @@ public class PlayFabTokenManager {
         JsonObject payload = new JsonObject();
         payload.add("device", device);
         payload.add("user", user);
-
-        JsonObject response = postJson(SESSION_START_URL, payload.toString(), "libhttpclient/1.0.0.0");
-
-        if (!response.has("result") || !response.getAsJsonObject("result").has("authorizationHeader")) {
-            throw new IOException("session/start response missing authorizationHeader");
-        }
-
-        JsonObject result = response.getAsJsonObject("result");
-        this.mcToken = result.get("authorizationHeader").getAsString();
-        if (result.has("validUntil")) {
-            this.mcTokenExpiry = result.get("validUntil").getAsString();
-        }
-
-        // Extract pmid from the MCToken JWT payload
-        this.pmsgId = extractPmsgId(this.mcToken);
-
-        logger.debug("[Nethernet] MCToken obtained");
+        // The client ends the body with one more byte: its Content-Length is one more than the
+        // JSON text (captured 2026-11-20). Its other request bodies end with a line feed.
+        return payload + "\n";
     }
 
-    private JsonObject postJson(String url, String jsonBody, @Nullable String userAgent) throws IOException {
-        HttpURLConnection con = (HttpURLConnection) URI.create(url).toURL().openConnection();
+    /**
+     * The client is built on first use, not with the class: a build that fails is then one failed
+     * authentication, which the caller tries again, and not a class that can never load.
+     * Unlike HttpURLConnection, this client adds no Accept header, which the game client does not
+     * send either.
+     */
+    private static synchronized HttpClient http() {
+        if (http == null) {
+            http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        }
+        return http;
+    }
+
+    /** Package-private so tests can answer for PlayFab and the session service. */
+    JsonObject postJson(String url, String jsonBody, @Nullable String userAgent) throws IOException {
+        URI uri = URI.create(url);
+        HttpRequest.Builder request = HttpRequest.newBuilder(uri)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
+        if (userAgent != null) {
+            request.header("User-Agent", userAgent);
+        }
+        // One deadline for the whole exchange. The client's own request timeout stops at the
+        // answer's headers before Java 26, so a body that stalls would hold the token thread.
+        CompletableFuture<HttpResponse<String>> pending =
+                http().sendAsync(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> response;
         try {
-            con.setRequestMethod("POST");
-            con.setRequestProperty("Content-Type", "application/json");
-            if (userAgent != null) {
-                con.setRequestProperty("User-Agent", userAgent);
-            }
-            con.setConnectTimeout(HTTP_TIMEOUT);
-            con.setReadTimeout(HTTP_TIMEOUT);
-            con.setDoOutput(true);
-
-            try (OutputStream os = con.getOutputStream()) {
-                os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
-            }
-
-            int code = con.getResponseCode();
-            if (code >= 400) {
-                String err = readStream(con.getErrorStream());
-                throw new IOException("HTTP " + code + ": " + err);
-            }
-
-            try (InputStreamReader isr = new InputStreamReader(con.getInputStream(), StandardCharsets.UTF_8)) {
-                return JsonParser.parseReader(isr).getAsJsonObject();
-            }
-        } finally {
-            con.disconnect();
+            response = pending.get(HTTP_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            pending.cancel(true);
+            throw new IOException("no answer from " + uri.getHost() + " within " + HTTP_TIMEOUT.toSeconds() + " seconds");
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof IOException io ? io : new IOException(e.getCause());
+        } catch (InterruptedException e) {
+            pending.cancel(true);
+            Thread.currentThread().interrupt();
+            InterruptedIOException interrupted = new InterruptedIOException("interrupted during the request to " + url);
+            interrupted.initCause(e);
+            throw interrupted;
         }
+        if (response.statusCode() / 100 != 2) {
+            throw new HttpStatusException(response.statusCode(), response.body());
+        }
+        return JsonParser.parseString(response.body()).getAsJsonObject();
     }
 
-    private String readStream(@Nullable InputStream stream) throws IOException {
-        if (stream == null) return "";
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) sb.append(line);
-            return sb.toString();
+    /** An answer that is no success, with the body the service explained it in. */
+    static final class HttpStatusException extends IOException {
+        private final int status;
+        private final String body;
+
+        HttpStatusException(int status, String body) {
+            super("HTTP " + status + ": " + body);
+            this.status = status;
+            this.body = body;
+        }
+
+        /**
+         * Whether this is PlayFab's answer to a login that may not create an account, for a custom
+         * ID without one: HTTP 400 with error code 1001 (measured 2026-11-20). Nothing else may
+         * lead to the request that creates an account.
+         */
+        boolean isAccountNotFound() {
+            if (status != 400) {
+                return false;
+            }
+            try {
+                JsonElement code = JsonParser.parseString(body).getAsJsonObject().get("errorCode");
+                return code instanceof JsonPrimitive number && number.isNumber()
+                        && number.getAsBigDecimal().compareTo(BigDecimal.valueOf(1001)) == 0;
+            } catch (RuntimeException e) {
+                return false;
+            }
         }
     }
 }

@@ -16,11 +16,13 @@ pluginManagement {
 
 rootProject.name = "geyser-parent"
 
-// Opt-in local transport testing against the sibling NetworkM checkout: -PlocalRaknet and
-// -PlocalNethernet substitute one transport each, -PlocalNetworkM both.
-val localRaknet = extra.has("localNetworkM") || extra.has("localRaknet")
-val localNethernet = extra.has("localNetworkM") || extra.has("localNethernet")
-if (localRaknet || localNethernet) {
+// Opt-in local transport testing against the sibling NetworkM checkout: -PlocalNetworkM
+// substitutes every NetworkM module the build resolves, so they all come from the same checkout.
+// The RakNet module is resolved only because the Protocol library still depends on it.
+// Explicit rules turn off Gradle's automatic substitution of each project's own coordinates
+// (group:project name), so both included builds list those too: the modded platforms'
+// jar-in-jar step requests every resolved component by them.
+if (extra.has("localNetworkM")) {
     val networkM = file(providers.gradleProperty("networkMDir").getOrElse("../NetworkM"))
     require(networkM.resolve("settings.gradle.kts").isFile) {
         "Local transport testing requires NetworkM at ${networkM.absolutePath}. " +
@@ -28,15 +30,14 @@ if (localRaknet || localNethernet) {
     }
     includeBuild(networkM) {
         dependencySubstitution {
-            if (localRaknet) {
-                substitute(module("io.github.sendablemetatype.netty:netty-transport-common"))
-                    .using(project(":transport-common"))
-                substitute(module("io.github.sendablemetatype.netty:netty-transport-raknet"))
-                    .using(project(":transport-raknet"))
+            for (transport in listOf("common", "nethernet", "raknet")) {
+                for (name in listOf("netty-transport-$transport", "transport-$transport")) {
+                    substitute(module("io.github.sendablemetatype.netty:$name"))
+                        .using(project(":transport-$transport"))
+                }
             }
-            if (localNethernet) {
-                substitute(module("io.github.sendablemetatype.netty:netty-transport-nethernet"))
-                    .using(project(":transport-nethernet"))
+            for (name in listOf("netty-nethernet-nxs", "nethernet-nxs")) {
+                substitute(module("io.github.sendablemetatype.netty:$name")).using(project(":nethernet-nxs"))
             }
         }
     }
@@ -46,18 +47,20 @@ if (localRaknet || localNethernet) {
 // pass -PlocalProtocol to substitute the JitPack-pinned protocol modules
 // with the local build. Normal and release builds keep using the pinned hash.
 if (extra.has("localProtocol")) {
-    val cloudburstProtocol = file("../CloudburstProtocol")
-    require(cloudburstProtocol.isDirectory) {
-        "-PlocalProtocol was set but ${cloudburstProtocol.absolutePath} does not exist"
+    val cloudburstProtocol = file(providers.gradleProperty("protocolDir").getOrElse("../CloudburstProtocol"))
+    require(cloudburstProtocol.resolve("settings.gradle.kts").isFile) {
+        "-PlocalProtocol requires CloudburstProtocol at ${cloudburstProtocol.absolutePath}. " +
+            "Set -PprotocolDir=/path/to/CloudburstProtocol to use another checkout."
     }
     includeBuild(cloudburstProtocol) {
         dependencySubstitution {
-            substitute(module("com.github.EduGeyser.education-edition-support:common"))
-                .using(project(":common"))
-            substitute(module("com.github.EduGeyser.education-edition-support:bedrock-codec"))
-                .using(project(":bedrock-codec"))
-            substitute(module("com.github.EduGeyser.education-edition-support:bedrock-connection"))
-                .using(project(":bedrock-connection"))
+            // The second group is the projects' own, which upstream CloudburstMC's Protocol publishes
+            // under too: without it the modded platforms nest upstream's snapshot from a repository
+            for (name in listOf("common", "bedrock-codec", "bedrock-connection")) {
+                for (group in listOf("com.github.EduGeyser.education-edition-support", "org.cloudburstmc.protocol")) {
+                    substitute(module("$group:$name")).using(project(":$name"))
+                }
+            }
         }
     }
 }

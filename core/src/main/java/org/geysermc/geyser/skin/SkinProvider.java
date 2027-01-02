@@ -56,8 +56,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Objects;
@@ -77,17 +77,18 @@ public class SkinProvider {
     static final Cape EMPTY_CAPE = new Cape("", "no-cape", ByteArrays.EMPTY_ARRAY, true);
 
     private static final Cache<String, Cape> CACHED_JAVA_CAPES = CacheBuilder.newBuilder()
-            .expireAfterAccess(1, TimeUnit.HOURS)
+            .expireAfterAccess(Duration.ofHours(1))
             .build();
     private static final Cache<String, Skin> CACHED_JAVA_SKINS = CacheBuilder.newBuilder()
-            .expireAfterAccess(1, TimeUnit.HOURS)
+            .expireAfterAccess(Duration.ofHours(1))
             .build();
 
-    private static final Cache<String, Cape> CACHED_BEDROCK_CAPES = CacheBuilder.newBuilder()
-            .expireAfterAccess(1, TimeUnit.HOURS)
+    // Keyed by player
+    private static final Cache<UUID, Cape> CACHED_BEDROCK_CAPES = CacheBuilder.newBuilder()
+            .expireAfterAccess(Duration.ofHours(1))
             .build();
-    private static final Cache<String, Skin> CACHED_BEDROCK_SKINS = CacheBuilder.newBuilder()
-            .expireAfterAccess(1, TimeUnit.HOURS)
+    private static final Cache<UUID, Skin> CACHED_BEDROCK_SKINS = CacheBuilder.newBuilder()
+            .expireAfterAccess(Duration.ofHours(1))
             .build();
 
     private static final Map<String, CompletableFuture<Cape>> requestedCapes = new ConcurrentHashMap<>();
@@ -222,10 +223,8 @@ public class SkinProvider {
             // Let's see if this player is a Bedrock player, and if so, let's pull their skin.
             GeyserSession session = GeyserImpl.getInstance().connectionByUuid(uuid);
             if (session != null) {
-                String skinId = session.getClientData().getSkinId();
-                skin = CACHED_BEDROCK_SKINS.getIfPresent(skinId);
-                String capeId = session.getClientData().getCapeId();
-                cape = CACHED_BEDROCK_CAPES.getIfPresent(capeId);
+                skin = CACHED_BEDROCK_SKINS.getIfPresent(uuid);
+                cape = CACHED_BEDROCK_CAPES.getIfPresent(uuid);
                 geometry = cachedGeometry.getOrDefault(uuid, geometry);
             }
         }
@@ -251,8 +250,7 @@ public class SkinProvider {
     private static Cape getCachedBedrockCape(UUID uuid) {
         GeyserSession session = GeyserImpl.getInstance().connectionByUuid(uuid);
         if (session != null) {
-            String capeId = session.getClientData().getCapeId();
-            Cape bedrockCape = CACHED_BEDROCK_CAPES.getIfPresent(capeId);
+            Cape bedrockCape = CACHED_BEDROCK_CAPES.getIfPresent(uuid);
             if (bedrockCape != null) {
                 return bedrockCape;
             }
@@ -397,13 +395,17 @@ public class SkinProvider {
     }
 
     static void storeBedrockSkin(UUID playerID, String skinId, byte[] skinData) {
-        Skin skin = new Skin(skinId, skinData);
-        CACHED_BEDROCK_SKINS.put(skin.textureUrl(), skin);
+        CACHED_BEDROCK_SKINS.put(playerID, new Skin(skinId, skinData));
     }
 
-    static void storeBedrockCape(String capeId, byte[] capeData) {
-        Cape cape = new Cape(capeId, capeId, capeData);
-        CACHED_BEDROCK_CAPES.put(capeId, cape);
+    static void storeBedrockCape(UUID playerID, String capeId, byte[] capeData) {
+        CACHED_BEDROCK_CAPES.put(playerID, new Cape(capeId, capeId, capeData));
+    }
+
+    public static void removeBedrockSkin(UUID playerID) {
+        CACHED_BEDROCK_SKINS.invalidate(playerID);
+        CACHED_BEDROCK_CAPES.invalidate(playerID);
+        cachedGeometry.remove(playerID);
     }
 
     static void storeBedrockGeometry(UUID playerID, byte[] geometryName, byte[] geometryData) {
@@ -629,7 +631,7 @@ public class SkinProvider {
         if (!TextureUrlChecker.isAllowedTextureDomain(imageUrl)) {
             return EMPTY_SKIN_IMAGE;
         }
-        HttpURLConnection con = (HttpURLConnection) new URL(imageUrl).openConnection();
+        HttpURLConnection con = (HttpURLConnection) WebUtils.toUrl(imageUrl).openConnection();
         con.setRequestProperty("User-Agent", WebUtils.getUserAgent());
         con.setConnectTimeout(10000);
         con.setReadTimeout(10000);

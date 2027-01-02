@@ -31,13 +31,23 @@ import org.geysermc.geyser.api.event.connection.ConnectionRequestEvent;
 import org.geysermc.geyser.text.GeyserLocale;
 
 import java.net.InetSocketAddress;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The pre-authentication gate every inbound connection passes, whichever transport carried it.
  */
 public final class ConnectionRequests {
 
+    private static final AtomicInteger ATTEMPTS = new AtomicInteger();
+
     private ConnectionRequests() {
+    }
+
+    /**
+     * @return how many connections asked this gate since the process started, refused ones included
+     */
+    public static int attempts() {
+        return ATTEMPTS.get();
     }
 
     /**
@@ -48,12 +58,15 @@ public final class ConnectionRequests {
      *
      * @param geyser        The running instance
      * @param clientAddress The address the connection came from
-     * @param proxyAddress  The proxy that forwarded it, or null when the transport has no proxy support
+     * @param proxyAddress  The proxy or relay that declared it, or null when nothing stood in between
+     * @param source        Where the transport learned the address, named in the debug line, or null
      * @return true when the connection may proceed
      */
     public static boolean accept(GeyserImpl geyser, InetSocketAddress clientAddress,
-                                 @Nullable InetSocketAddress proxyAddress) {
-        String ip = geyser.config().logPlayerIpAddresses() ? String.valueOf(clientAddress) : "<IP address withheld>";
+                                 @Nullable InetSocketAddress proxyAddress, @Nullable String source) {
+        ATTEMPTS.incrementAndGet();
+        boolean logIps = geyser.config().logPlayerIpAddresses();
+        String ip = logIps ? String.valueOf(clientAddress) : "<IP address withheld>";
 
         ConnectionRequestEvent requestEvent = new ConnectionRequestEvent(clientAddress, proxyAddress);
         geyser.eventBus().fire(requestEvent);
@@ -62,7 +75,10 @@ public final class ConnectionRequests {
             return false;
         }
 
-        geyser.getLogger().debug(GeyserLocale.getLocaleStringLog("geyser.network.attempt_connect", ip));
+        String via = proxyAddress == null ? "" : "via " + (logIps ? proxyAddress : "<Proxy IP address withheld>");
+        String detail = String.join(" ", source == null ? "" : source, via).trim();
+        geyser.getLogger().debug(GeyserLocale.getLocaleStringLog("geyser.network.attempt_connect", ip)
+                + (detail.isEmpty() ? "" : " (" + detail + ")"));
         return true;
     }
 }
